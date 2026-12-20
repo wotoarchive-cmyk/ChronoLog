@@ -1,0 +1,22 @@
+# ChronoLog configuration.
+# This file is created automatically at %APPDATA%\ChronoLog\config.toml on first launch.
+# Restart ChronoLog after editing it by hand (changes made in the Settings view apply immediately).
+
+# Seconds without mouse or keyboard input before you are considered away (AFK).
+# Fullscreen windows, playing audio and the programs in "afk_exempt" prevent AFK.
+afk_timeout_secs = 300
+
+# Returning to the same program within this many seconds continues the same session.
+session_merge_gap_secs = 60
+
+# Programs that are never tracked (matched by executable name, not case-sensitive).
+blacklist = ["Bitwarden.exe", "bitwarden.exe", "LockApp.exe"]
+
+# Programs that never count as AFK while they are in the foreground.
+afk_exempt = ["mpv.exe", "vlc.exe", "discord.exe"]
+
+# Optional friendly names shown in the app and in reports.
+# Keep this section at the end of the file.
+[aliases]
+# "eldenring.exe" = "Elden Ring"
+# "chrome.exe" = "Google Chrome"

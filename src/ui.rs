@@ -1,0 +1,585 @@
+//! The window: header, Today, Reports and Settings views.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        mpsc::{Receiver, Sender},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Result};
+use chrono::{Days, Local, NaiveDate, TimeZone};
+use eframe::egui::{self, Color32, RichText, ViewportCommand};
+
+use crate::{
+    config::Config,
+    db::{DayStats, ReportRow, SessionRow},
+    report::{self, AppEntry, Period},
+    tracker::{lock, SharedEngine},
+    tray::{self, Tray, TrayCommand},
+};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const ACTIVE_COLOR: Color32 = Color32::from_rgb(40, 160, 80);
+const WARNING_COLOR: Color32 = Color32::from_rgb(200, 130, 0);
+
+/// Locations of the files the window reads and writes.
+#[derive(Clone)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub reports: PathBuf,
+}
+
+/// Editable copy of the settings shown in the Settings view.
+pub struct SettingsForm {
+    pub afk_minutes: f64,
+    pub merge_gap_secs: u64,
+    pub blacklist: String,
+    pub afk_exempt: String,
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl SettingsForm {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            afk_minutes: config.afk_timeout_secs as f64 / 60.0,
+            merge_gap_secs: config.session_merge_gap_secs,
+            blacklist: config.blacklist.join("\n"),
+            afk_exempt: config.afk_exempt.join("\n"),
+        }
+    }
+
+    pub fn apply(&self, base: &Config) -> Config {
+        Config {
+            afk_timeout_secs: (self.afk_minutes * 60.0).round().max(1.0) as u64,
+            session_merge_gap_secs: self.merge_gap_secs,
+            blacklist: lines(&self.blacklist),
+            afk_exempt: lines(&self.afk_exempt),
+            aliases: base.aliases.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Today,
+    Reports,
+    Settings,
+}
+
+struct Status {
+    text: String,
+    is_error: bool,
+}
+
+struct TodayRow {
+    app: AppEntry,
+    last_interval: String,
+}
+
+struct TodayView {
+    active_secs: i64,
+    stats: DayStats,
+    rows: Vec<TodayRow>,
+}
+
+fn clock(timestamp: i64) -> String {
+    Local
+        .timestamp_opt(timestamp, 0)
+        .earliest()
+        .map(|time| time.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn today_view(config: &Config, sessions: &[SessionRow], stats: DayStats) -> TodayView {
+    let rows: Vec<TodayRow> = report::rank_apps(config, sessions)
+        .into_iter()
+        .map(|app| {
+            let last_interval = sessions
+                .iter()
+                .filter(|session| session.app_name.eq_ignore_ascii_case(&app.app_name))
+                .max_by_key(|session| session.end_at)
+                .map(|session| format!("{} - {}", clock(session.start_at), clock(session.end_at)))
+                .unwrap_or_default();
+            TodayRow { app, last_interval }
+        })
+        .collect();
+    TodayView {
+        active_secs: rows.iter().map(|row| row.app.total_secs).sum(),
+        stats,
+        rows,
+    }
+}
+
+pub struct ChronoApp {
+    engine: SharedEngine,
+    paths: Paths,
+    commands: Receiver<TrayCommand>,
+    tray: Option<Tray>,
+    quitting: bool,
+    tab: Tab,
+    status: Option<Status>,
+    today: Option<(Instant, TodayView)>,
+    reports: Vec<ReportRow>,
+    past_day: NaiveDate,
+    past_week: NaiveDate,
+    settings: SettingsForm,
+}
+
+impl ChronoApp {
+    fn new(
+        context: &egui::Context,
+        engine: SharedEngine,
+        paths: Paths,
+        sender: Sender<TrayCommand>,
+        commands: Receiver<TrayCommand>,
+    ) -> Self {
+        let (tray, status) = match Tray::new(sender, context.clone()) {
+            Ok(tray) => (Some(tray), None),
+            Err(error) => {
+                let text = format!("No tray icon, so closing the window will quit: {error:#}");
+                (
+                    None,
+                    Some(Status {
+                        text,
+                        is_error: true,
+                    }),
+                )
+            }
+        };
+        let settings = SettingsForm::from_config(lock(&engine).config());
+        let today = Local::now().date_naive();
+        Self {
+            engine,
+            paths,
+            commands,
+            tray,
+            quitting: false,
+            tab: Tab::Today,
+            status,
+            today: None,
+            reports: Vec::new(),
+            past_day: today,
+            past_week: today,
+            settings,
+        }
+    }
+
+    fn report_result<T>(&mut self, result: Result<T>, success: impl FnOnce(T) -> String) {
+        self.status = Some(match result {
+            Ok(value) => Status {
+                text: success(value),
+                is_error: false,
+            },
+            Err(error) => Status {
+                text: format!("{error:#}"),
+                is_error: true,
+            },
+        });
+    }
+
+    fn toggle_pause(&mut self) {
+        let result = {
+            let mut engine = lock(&self.engine);
+            let paused = !engine.is_paused();
+            engine.set_paused(paused)
+        };
+        if let Err(error) = result {
+            self.report_result::<()>(Err(error), |()| String::new());
+        }
+        self.today = None;
+    }
+
+    fn generate(&mut self, period: Period) {
+        let result = lock(&self.engine).generate_report(&self.paths.reports, period, Local::now());
+        self.report_result(result, |report| {
+            format!("Created {} and {}", report.md_file, report.json_file)
+        });
+        self.load_reports();
+    }
+
+    fn load_reports(&mut self) {
+        let result = lock(&self.engine).db.reports();
+        match result {
+            Ok(reports) => self.reports = reports,
+            Err(error) => self.report_result::<()>(Err(error), |()| String::new()),
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let result = (|| -> Result<()> {
+            let mut engine = lock(&self.engine);
+            self.settings
+                .apply(engine.config())
+                .save(&self.paths.config)?;
+            // Reloading also picks up aliases edited by hand since startup.
+            let config = Config::load_or_create(&self.paths.config)?;
+            self.settings = SettingsForm::from_config(&config);
+            engine.set_config(config);
+            Ok(())
+        })();
+        self.today = None;
+        self.report_result(result, |()| "Settings saved".to_owned());
+    }
+
+    fn open_reports_folder(&mut self) {
+        let result = std::fs::create_dir_all(&self.paths.reports).and_then(|()| {
+            std::process::Command::new("explorer.exe")
+                .arg(&self.paths.reports)
+                .spawn()
+        });
+        if let Err(error) = result {
+            self.report_result::<()>(Err(error.into()), |()| String::new());
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let (paused, tracking_error) = {
+            let engine = lock(&self.engine);
+            (engine.is_paused(), engine.last_error.clone())
+        };
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let (label, color) = if paused {
+                ("Paused", WARNING_COLOR)
+            } else {
+                ("Active", ACTIVE_COLOR)
+            };
+            // Painted rather than typed: the built-in font has no dot character.
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 5.0, color);
+            ui.label(RichText::new(label).color(color).strong().size(16.0));
+            if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                self.toggle_pause();
+            }
+            ui.separator();
+            let today = Local::now().date_naive();
+            if ui.button("Generate Daily Report").clicked() {
+                self.generate(Period::Day(today));
+            }
+            if ui.button("Generate Weekly Report").clicked() {
+                self.generate(Period::Week(today));
+            }
+        });
+        if let Some(status) = &self.status {
+            if status.is_error {
+                ui.colored_label(ui.visuals().error_fg_color, &status.text);
+            } else {
+                ui.label(&status.text);
+            }
+        }
+        if let Some(error) = tracking_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Could not save tracking data: {error}"),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (Tab::Today, "Today"),
+                (Tab::Reports, "Reports"),
+                (Tab::Settings, "Settings"),
+            ] {
+                if ui.selectable_value(&mut self.tab, tab, label).clicked() {
+                    self.today = None;
+                    if tab == Tab::Reports {
+                        self.load_reports();
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
+    fn today_tab(&mut self, ui: &mut egui::Ui) {
+        let stale = self
+            .today
+            .as_ref()
+            .is_none_or(|(loaded, _)| loaded.elapsed() >= REFRESH_INTERVAL);
+        if stale {
+            let engine = lock(&self.engine);
+            match engine.day_snapshot(Local::now().date_naive()) {
+                Ok((sessions, stats)) => {
+                    let view = today_view(engine.config(), &sessions, stats);
+                    self.today = Some((Instant::now(), view));
+                }
+                Err(error) => {
+                    drop(engine);
+                    self.report_result::<()>(Err(error), |()| String::new());
+                }
+            }
+        }
+        let Some((_, view)) = &self.today else {
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            metric(
+                ui,
+                "Active time",
+                &report::format_duration(view.active_secs),
+            );
+            metric(
+                ui,
+                "AFK time",
+                &report::format_duration(view.stats.afk_secs),
+            );
+            metric(ui, "App switches", &view.stats.switch_count.to_string());
+        });
+        ui.add_space(8.0);
+        if view.rows.is_empty() {
+            ui.label("Nothing tracked yet today.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Grid::new("today_apps")
+                    .striped(true)
+                    .num_columns(4)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for title in ["App", "Opens", "Total Time", "Last Interval"] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for row in &view.rows {
+                            ui.label(&row.app.display_name)
+                                .on_hover_text(&row.app.app_name);
+                            ui.label(row.app.sessions.to_string());
+                            ui.label(&row.app.total);
+                            ui.label(&row.last_interval);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn reports_tab(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open Reports Folder").clicked() {
+            self.open_reports_folder();
+        }
+        ui.add_space(8.0);
+        ui.strong("Report a past period");
+        let today = Local::now().date_naive();
+        let day = self.past_day.to_string();
+        if let Some(period) = period_picker(ui, "Day", &mut self.past_day, 1, &day, today) {
+            self.generate(Period::Day(period));
+        }
+        let week = report::week_label(self.past_week);
+        if let Some(period) = period_picker(ui, "Week", &mut self.past_week, 7, &week, today) {
+            self.generate(Period::Week(period));
+        }
+        ui.separator();
+
+        if self.reports.is_empty() {
+            ui.label("No reports generated yet.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Grid::new("report_list")
+                    .striped(true)
+                    .num_columns(4)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for title in ["ID", "Type", "Date / Week", "Created"] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for row in &self.reports {
+                            ui.label(format!("{:04}", row.id));
+                            ui.label(if row.kind == "daily" {
+                                "Daily"
+                            } else {
+                                "Weekly"
+                            });
+                            ui.label(&row.period);
+                            let created = Local.timestamp_opt(row.created_at, 0).earliest();
+                            ui.label(
+                                created
+                                    .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+                                    .unwrap_or_default(),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Grid::new("settings_numbers")
+                    .num_columns(2)
+                    .spacing([24.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("AFK timeout (minutes)");
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.afk_minutes)
+                                .range(0.1..=1440.0)
+                                .speed(0.5)
+                                .max_decimals(2),
+                        );
+                        ui.end_row();
+                        ui.label("Session merge gap (seconds)");
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.merge_gap_secs)
+                                .range(0..=86_400),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                ui.label("Never track these programs (one per line)");
+                ui.add(egui::TextEdit::multiline(&mut self.settings.blacklist).desired_rows(4));
+                ui.add_space(8.0);
+                ui.label("Never mark these programs as AFK (one per line)");
+                ui.add(egui::TextEdit::multiline(&mut self.settings.afk_exempt).desired_rows(4));
+                ui.add_space(8.0);
+                if ui.button("Save").clicked() {
+                    self.save_settings();
+                }
+                ui.add_space(8.0);
+                ui.weak(format!(
+                    "Friendly app names are set in {}",
+                    self.paths.config.display()
+                ));
+            });
+    }
+}
+
+fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.group(|ui| {
+        ui.set_min_width(120.0);
+        ui.vertical(|ui| {
+            ui.weak(label);
+            ui.label(RichText::new(value).size(22.0).strong());
+        });
+    });
+}
+
+/// `< period >` stepper with a button; returns the date to report when pressed.
+fn period_picker(
+    ui: &mut egui::Ui,
+    name: &str,
+    date: &mut NaiveDate,
+    step_days: u64,
+    label: &str,
+    today: NaiveDate,
+) -> Option<NaiveDate> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.label(format!("{name}:"));
+        if ui.small_button("<").clicked() {
+            *date = *date - Days::new(step_days);
+        }
+        ui.monospace(label);
+        let next = *date + Days::new(step_days);
+        if ui
+            .add_enabled(next <= today, egui::Button::new(">").small())
+            .clicked()
+        {
+            *date = next;
+        }
+        if ui.button("Generate").clicked() {
+            chosen = Some(*date);
+        }
+    });
+    chosen
+}
+
+fn show_window(context: &egui::Context) {
+    context.send_viewport_cmd(ViewportCommand::Visible(true));
+    context.send_viewport_cmd(ViewportCommand::Minimized(false));
+    context.send_viewport_cmd(ViewportCommand::Focus);
+}
+
+impl eframe::App for ChronoApp {
+    // Runs even while the window is hidden in the tray.
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                TrayCommand::Open => {
+                    self.today = None;
+                    self.load_reports();
+                    show_window(context);
+                }
+                TrayCommand::TogglePause => self.toggle_pause(),
+                TrayCommand::Quit => {
+                    self.quitting = true;
+                    context.send_viewport_cmd(ViewportCommand::Close);
+                    // A hidden window only processes the close on its next pass.
+                    context.request_repaint();
+                }
+            }
+        }
+
+        let close_requested = context.input(|input| input.viewport().close_requested());
+        if close_requested && !self.quitting && self.tray.is_some() {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            context.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        if let Some(tray) = &mut self.tray {
+            tray.sync(lock(&self.engine).is_paused());
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("header").show(ui, |ui| self.header(ui));
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Today => self.today_tab(ui),
+            Tab::Reports => self.reports_tab(ui),
+            Tab::Settings => self.settings_tab(ui),
+        });
+        ui.ctx().request_repaint_after(REFRESH_INTERVAL);
+    }
+}
+
+/// Opens the window and blocks until the user quits.
+pub fn run(
+    engine: SharedEngine,
+    paths: Paths,
+    sender: Sender<TrayCommand>,
+    commands: Receiver<TrayCommand>,
+    on_ready: impl FnOnce(egui::Context) + 'static,
+) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ChronoLog")
+            .with_inner_size([720.0, 520.0])
+            .with_min_inner_size([560.0, 380.0])
+            .with_icon(Arc::new(tray::window_icon())),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ChronoLog",
+        options,
+        Box::new(move |creation| {
+            on_ready(creation.egui_ctx.clone());
+            Ok(Box::new(ChronoApp::new(
+                &creation.egui_ctx,
+                engine,
+                paths,
+                sender,
+                commands,
+            )))
+        }),
+    )
+    .map_err(|error| anyhow!("could not open the window: {error}"))
+}
+
+#[cfg(test)]
+mod tests;

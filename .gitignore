@@ -1,0 +1,15 @@
+target/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+reports/
+config.toml
+
+# Temporary, log and editor files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+.env
