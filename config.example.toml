@@ -10,13 +10,27 @@ afk_timeout_secs = 300
 session_merge_gap_secs = 60
 
 # Programs that are never tracked (matched by executable name, not case-sensitive).
-blacklist = ["Bitwarden.exe", "bitwarden.exe", "LockApp.exe"]
+blacklist = ["Bitwarden.exe", "bitwarden.exe", "LockApp.exe", "chronolog.exe"]
 
 # Programs that never count as AFK while they are in the foreground.
 afk_exempt = ["mpv.exe", "vlc.exe", "discord.exe"]
 
-# Optional friendly names shown in the app and in reports.
-# Keep this section at the end of the file.
+# Web browsers. Their product name (such as "Helium" or "Google Chrome") is recorded,
+# and the browser rules below apply to them.
+browsers = ["chrome.exe", "helium.exe", "msedge.exe", "brave.exe", "firefox.exe"]
+
+# Keep the sections below after all the settings above.
+
+# Count browser time per site: if the title of the focused browser window contains the text
+# on the left (not case-sensitive), the name on the right is recorded. The longest match wins.
+# The title itself is never stored. No rules means titles are never read.
+[browser_rules]
+# "WhatsApp" = "WhatsApp Web"
+# "Instagram" = "Instagram"
+# "GitHub" = "GitHub"
+# "YouTube" = "YouTube"
+
+# Optional friendly names shown in the app and in reports, by executable or product name.
 [aliases]
 # "eldenring.exe" = "Elden Ring"
-# "chrome.exe" = "Google Chrome"
+# "Brave Browser" = "Brave"

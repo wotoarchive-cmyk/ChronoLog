@@ -1,21 +1,28 @@
 //! Reads the foreground app, input idle time, fullscreen state and audio activity from Windows.
+//!
+//! Privacy: a browser window title is only held long enough to match the browser rules.
+//! Nothing but the name from the matching rule leaves this module.
 
 use std::{
+    collections::{BTreeSet, HashMap},
+    ffi::c_void,
     mem::size_of,
     time::{Duration, Instant},
 };
 
 use windows::{
-    core::{BOOL, PWSTR},
+    core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, RECT},
         Graphics::Gdi::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         Media::Audio::{
-            eRender, Endpoints::IAudioMeterInformation, IMMDeviceEnumerator, MMDeviceEnumerator,
-            DEVICE_STATE_ACTIVE,
+            eRender, AudioSessionStateActive, Endpoints::IAudioMeterInformation,
+            IAudioSessionControl2, IAudioSessionManager2, IMMDeviceCollection, IMMDeviceEnumerator,
+            MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
         },
+        Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
             Diagnostics::ToolHelp::{
@@ -32,14 +39,15 @@ use windows::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
             WindowsAndMessaging::{
                 EnumChildWindows, GetClassNameW, GetForegroundWindow, GetShellWindow,
-                GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE,
-                WS_CAPTION,
+                GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsZoomed,
+                GWL_STYLE, WS_CAPTION,
             },
         },
     },
 };
 
-use super::Sample;
+use super::{Program, Sample};
+use crate::config::Config;
 
 /// Audio is only checked when the AFK timeout is this close, which keeps polling cheap.
 const AUDIO_LOOKAHEAD: Duration = Duration::from_secs(30);
@@ -51,8 +59,24 @@ const AUDIO_THRESHOLD: f32 = 0.001;
 /// Host process of Store apps; the real app owns one of its child windows.
 const UWP_HOST: &str = "ApplicationFrameHost.exe";
 
+/// Product names by executable path, so each file is read once rather than on every poll.
+#[derive(Default)]
+struct ProductCache(HashMap<String, Option<String>>);
+
+impl ProductCache {
+    fn get(&mut self, path: &str, load: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        if let Some(product) = self.0.get(path) {
+            return product.clone();
+        }
+        let product = load(path);
+        self.0.insert(path.to_owned(), product.clone());
+        product
+    }
+}
+
 pub struct Probe {
     last_sound: Option<Instant>,
+    products: ProductCache,
 }
 
 impl Probe {
@@ -62,18 +86,35 @@ impl Probe {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        Self { last_sound: None }
+        Self {
+            last_sound: None,
+            products: ProductCache::default(),
+        }
     }
 
-    pub fn sample(&mut self, afk_timeout: Duration) -> Sample {
+    pub fn sample(&mut self, config: &Config) -> Sample {
         let idle = idle_time();
+        let afk_timeout = Duration::from_secs(config.afk_timeout_secs);
         if idle + AUDIO_LOOKAHEAD >= afk_timeout && audio_is_playing().unwrap_or(false) {
             self.last_sound = Some(Instant::now());
         }
         // SAFETY: takes no arguments; a null handle is handled by the callees.
         let window = unsafe { GetForegroundWindow() };
+        let focused = foreground_process(window).and_then(|id| self.program(id, config));
+        let site = focused
+            .as_ref()
+            .and_then(|program| browser_site(config, &program.name, || window_title(window)));
+        let background_audio = active_audio_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| self.program(id, config))
+            .collect();
+        let (app, product) = focused.map_or((None, None), |p| (Some(p.name), p.product));
         Sample {
-            app: foreground_app(window),
+            app,
+            product,
+            site,
+            background_audio,
             idle,
             fullscreen: is_fullscreen(window),
             audio: self
@@ -81,6 +122,95 @@ impl Probe {
                 .is_some_and(|heard| heard.elapsed() <= AUDIO_HOLD),
         }
     }
+
+    /// Executable name of a process, plus the product name if it is a browser.
+    fn program(&mut self, process: u32, config: &Config) -> Option<Program> {
+        if process == 0 {
+            return None;
+        }
+        let path = image_path(process);
+        let name = path
+            .as_deref()
+            .and_then(|path| path.rsplit('\\').next().map(str::to_owned))
+            .or_else(|| name_from_process_list(process))?;
+        let product = path
+            .filter(|_| config.is_browser(&name))
+            .and_then(|path| self.products.get(&path, file_product));
+        Some(Program { name, product })
+    }
+}
+
+/// The browser rule matching the window of `app`. `read_title` is only called when one could.
+fn browser_site(config: &Config, app: &str, read_title: impl FnOnce() -> String) -> Option<String> {
+    if !config.wants_title(app) {
+        return None;
+    }
+    config.site_for(&read_title()).map(str::to_owned)
+}
+
+fn window_title(window: HWND) -> String {
+    let mut buffer = [0u16; 1024];
+    // SAFETY: the buffer is writable for its whole length.
+    unsafe {
+        GetWindowTextW(window, &mut buffer);
+    }
+    utf16_until_nul(&buffer)
+}
+
+/// `ProductName`, or `FileDescription` when that is missing.
+fn pick_product_name(product: Option<String>, description: Option<String>) -> Option<String> {
+    [product, description]
+        .into_iter()
+        .flatten()
+        .map(|name| name.trim().to_owned())
+        .find(|name| !name.is_empty())
+}
+
+/// The product name in the version information of an executable.
+fn file_product(path: &str) -> Option<String> {
+    let path = HSTRING::from(path);
+    // SAFETY: `path` is nul-terminated and outlives the call.
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 {
+        return None;
+    }
+    // Made of `u32` so the structures inside are aligned.
+    let mut block = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+    // SAFETY: `block` holds at least `size` bytes.
+    unsafe { GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()? };
+
+    // The strings are stored per language and code page; US English is the usual fallback.
+    let (language, code_page) = version_value(&block, "\\VarFileInfo\\Translation")
+        .filter(|&(_, bytes)| bytes >= 4)
+        // SAFETY: the value holds at least one pair of `u16`.
+        .map(|(value, _)| unsafe { value.cast::<[u16; 2]>().read_unaligned() })
+        .map_or((0x0409, 0x04b0), |pair| (pair[0], pair[1]));
+    let string = |name: &str| {
+        let key = format!("\\StringFileInfo\\{language:04x}{code_page:04x}\\{name}");
+        let (value, length) = version_value(&block, &key)?;
+        // SAFETY: for a string, `length` counts the `u16` characters at `value` inside `block`.
+        let text = unsafe { std::slice::from_raw_parts(value.cast::<u16>(), length) };
+        Some(utf16_until_nul(text))
+    };
+    pick_product_name(string("ProductName"), string("FileDescription"))
+}
+
+/// Pointer into `block` and length of one version-information value.
+fn version_value(block: &[u32], key: &str) -> Option<(*const c_void, usize)> {
+    let key = HSTRING::from(key);
+    let mut value = std::ptr::null_mut();
+    let mut length = 0;
+    // SAFETY: `block` was filled by `GetFileVersionInfoW`; the outputs are writable.
+    let found = unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            PCWSTR(key.as_ptr()),
+            &mut value,
+            &mut length,
+        )
+    };
+    (found.as_bool() && !value.is_null() && length > 0)
+        .then_some((value.cast_const(), length as usize))
 }
 
 fn idle_time() -> Duration {
@@ -97,12 +227,55 @@ fn idle_time() -> Duration {
     }
 }
 
-fn audio_is_playing() -> windows::core::Result<bool> {
+fn output_devices() -> windows::core::Result<IMMDeviceCollection> {
     // SAFETY: COM calls on interfaces created here, after `CoInitializeEx` on this thread.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+    }
+}
+
+/// Processes holding an active audio session on any output device.
+fn active_audio_processes() -> windows::core::Result<BTreeSet<u32>> {
+    let devices = output_devices()?;
+    let mut processes = BTreeSet::new();
+    // SAFETY: COM calls on interfaces created here, after `CoInitializeEx` on this thread.
+    unsafe {
+        for index in 0..devices.GetCount()? {
+            // One device that cannot be queried must not hide the others.
+            let Ok(sessions) = devices
+                .Item(index)
+                .and_then(|device| device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|manager| manager.GetSessionEnumerator())
+            else {
+                continue;
+            };
+            for session in 0..sessions.GetCount().unwrap_or(0) {
+                // A session can end while it is being read; skip just that one.
+                let Ok(control) = sessions.GetSession(session) else {
+                    continue;
+                };
+                if control.GetState() != Ok(AudioSessionStateActive) {
+                    continue;
+                }
+                let process = control
+                    .cast::<IAudioSessionControl2>()
+                    .and_then(|control| control.GetProcessId());
+                // Zero is the system sounds session.
+                if let Ok(process @ 1..) = process {
+                    processes.insert(process);
+                }
+            }
+        }
+    }
+    Ok(processes)
+}
+
+fn audio_is_playing() -> windows::core::Result<bool> {
+    let devices = output_devices()?;
+    // SAFETY: COM calls on interfaces created here, after `CoInitializeEx` on this thread.
+    unsafe {
         for index in 0..devices.GetCount()? {
             let meter: IAudioMeterInformation = devices.Item(index)?.Activate(CLSCTX_ALL, None)?;
             if meter.GetPeakValue()? > AUDIO_THRESHOLD {
@@ -125,16 +298,6 @@ fn process_id(window: HWND) -> u32 {
 fn utf16_until_nul(buffer: &[u16]) -> String {
     let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..length])
-}
-
-/// Executable file name of a process, such as `chrome.exe`.
-fn executable_name(process: u32) -> Option<String> {
-    if process == 0 {
-        return None;
-    }
-    image_path(process)
-        .and_then(|path| path.rsplit('\\').next().map(str::to_owned))
-        .or_else(|| name_from_process_list(process))
 }
 
 fn image_path(process: u32) -> Option<String> {
@@ -194,14 +357,19 @@ unsafe extern "system" fn find_other_process(window: HWND, parameter: LPARAM) ->
     true.into()
 }
 
-fn foreground_app(window: HWND) -> Option<String> {
+/// The process that owns the focused app.
+fn foreground_process(window: HWND) -> Option<u32> {
     if window.is_invalid() {
         return None;
     }
     let process = process_id(window);
-    let name = executable_name(process)?;
-    if !name.eq_ignore_ascii_case(UWP_HOST) {
-        return Some(name);
+    let is_uwp_host = image_path(process).is_some_and(|path| {
+        path.rsplit('\\')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(UWP_HOST))
+    });
+    if !is_uwp_host {
+        return Some(process);
     }
     let mut search = ChildSearch {
         host: process,
@@ -215,7 +383,11 @@ fn foreground_app(window: HWND) -> Option<String> {
             LPARAM(&mut search as *mut ChildSearch as isize),
         );
     }
-    executable_name(search.found).or(Some(name))
+    Some(if search.found == 0 {
+        process
+    } else {
+        search.found
+    })
 }
 
 fn is_fullscreen(window: HWND) -> bool {
@@ -259,14 +431,88 @@ fn is_fullscreen(window: HWND) -> bool {
 mod tests {
     use super::*;
 
+    fn rules() -> Config {
+        Config::parse("[browser_rules]\n\"GitHub\" = \"GitHub\"\n").unwrap()
+    }
+
+    #[test]
+    fn only_the_rule_name_comes_out_of_a_browser_title() {
+        let title = || "Private repository - GitHub - Helium".to_owned();
+        assert_eq!(
+            browser_site(&rules(), "chrome.exe", title),
+            Some("GitHub".to_owned())
+        );
+        let other = || "Online banking - Helium".to_owned();
+        assert_eq!(browser_site(&rules(), "chrome.exe", other), None);
+    }
+
+    #[test]
+    fn titles_are_not_read_unless_a_rule_can_apply() {
+        let never = || -> String { panic!("the title was read") };
+        assert_eq!(browser_site(&rules(), "notepad.exe", never), None);
+        assert_eq!(browser_site(&Config::default(), "chrome.exe", never), None);
+    }
+
+    #[test]
+    fn the_product_name_falls_back_to_the_file_description() {
+        let text = |value: &str| Some(value.to_owned());
+        assert_eq!(
+            pick_product_name(text(" Helium "), text("Other")),
+            text("Helium")
+        );
+        assert_eq!(
+            pick_product_name(text("  "), text("Google Chrome")),
+            text("Google Chrome")
+        );
+        assert_eq!(pick_product_name(None, text("Firefox")), text("Firefox"));
+        assert_eq!(pick_product_name(None, text("")), None);
+    }
+
+    #[test]
+    fn version_info_is_read_once_per_executable_path() {
+        let mut cache = ProductCache::default();
+        let mut loads = 0;
+        let mut get = |path: &str, name: Option<&str>| {
+            cache.get(path, |_| {
+                loads += 1;
+                name.map(str::to_owned)
+            })
+        };
+        assert_eq!(
+            get("C:\\a\\chrome.exe", Some("Helium")).as_deref(),
+            Some("Helium")
+        );
+        assert_eq!(
+            get("C:\\a\\chrome.exe", Some("changed")).as_deref(),
+            Some("Helium")
+        );
+        assert_eq!(get("C:\\b\\chrome.exe", None), None);
+        // A file without version info is not read again either.
+        assert_eq!(get("C:\\b\\chrome.exe", Some("late")), None);
+        assert_eq!(loads, 2);
+    }
+
+    #[test]
+    fn version_info_of_a_windows_program_can_be_read() {
+        let windows = std::env::var("WINDIR").unwrap();
+        let name = file_product(&format!("{windows}\\explorer.exe"));
+        assert!(
+            name.as_deref().is_some_and(|name| name.contains("Windows")),
+            "{name:?}"
+        );
+        assert_eq!(file_product(&format!("{windows}\\no-such-file.exe")), None);
+    }
+
     /// Needs a logged-in desktop: `cargo test -- --ignored --nocapture`.
     #[test]
     #[ignore = "reads the real desktop"]
     fn windows_queries_work_on_this_machine() {
-        let sample = Probe::new().sample(Duration::ZERO);
+        let sample = Probe::new().sample(&Config::default());
         let audio = audio_is_playing();
-        println!("{sample:?}, audio query: {audio:?}");
+        let sessions = active_audio_processes();
+        println!("{sample:?}, audio query: {audio:?}, audio sessions: {sessions:?}");
         assert!(audio.is_ok());
+        assert!(sessions.is_ok());
         assert!(sample.app.is_some());
     }
 }

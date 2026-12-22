@@ -18,7 +18,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -86,13 +86,13 @@ fn spawn_tracker(engine: SharedEngine) -> (Sender<()>, JoinHandle<()>) {
     let thread = thread::spawn(move || {
         let mut probe = Probe::new();
         loop {
-            let (paused, afk_timeout) = {
+            let (paused, config) = {
                 let engine = lock(&engine);
-                (engine.is_paused(), engine.config().afk_timeout_secs)
+                (engine.is_paused(), engine.config().clone())
             };
             if !paused {
                 // Probe without holding the lock, so the window never waits on Windows.
-                let sample = probe.sample(Duration::from_secs(afk_timeout));
+                let sample = probe.sample(&config);
                 // A failed write is kept in `last_error` and retried a minute later.
                 let _ = lock(&engine).tick(Local::now(), Instant::now(), sample);
             }

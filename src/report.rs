@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::{
     config::Config,
-    db::{DayStats, Db, ReportRow, SessionRow},
+    db::{AudioRow, DayStats, Db, ReportRow, SessionRow},
 };
 
 const TOP_APPS: usize = 10;
@@ -23,6 +23,8 @@ pub enum Period {
 #[derive(Debug, Serialize)]
 pub struct AppEntry {
     pub app_name: String,
+    pub product: Option<String>,
+    pub site: Option<String>,
     pub display_name: String,
     pub total_secs: i64,
     pub total: String,
@@ -39,7 +41,18 @@ pub struct Interval {
     pub duration_secs: i64,
     pub duration: String,
     pub app_name: String,
+    pub product: Option<String>,
+    pub site: Option<String>,
     pub display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AudioEntry {
+    pub app_name: String,
+    pub product: Option<String>,
+    pub display_name: String,
+    pub total_secs: i64,
+    pub total: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,6 +74,8 @@ pub struct DailyReport {
     pub totals: DailyTotals,
     pub apps: Vec<AppEntry>,
     pub timeline: Vec<Interval>,
+    /// Not part of the active time.
+    pub background_audio: Vec<AudioEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +132,8 @@ pub struct WeeklyReport {
     pub days: Vec<DayTotal>,
     pub top_apps: Vec<WeeklyApp>,
     pub comparison: Comparison,
+    /// Not part of the active time.
+    pub background_audio: Vec<AudioEntry>,
 }
 
 pub fn format_duration(secs: i64) -> String {
@@ -177,22 +194,46 @@ fn tracked<'a>(config: &'a Config, rows: &'a [SessionRow]) -> impl Iterator<Item
         .filter(|row| row.duration_secs > 0 && !config.is_blacklisted(&row.app_name))
 }
 
-/// Per-executable totals, longest first.
+/// What one ranking entry stands for: executable, product and site.
+type AppKey = (String, Option<String>, Option<String>);
+
+fn app_key(app: &str, product: &Option<String>, site: &Option<String>) -> AppKey {
+    (app.to_lowercase(), product.clone(), site.clone())
+}
+
+impl AppEntry {
+    fn key(&self) -> AppKey {
+        app_key(&self.app_name, &self.product, &self.site)
+    }
+
+    /// Whether `row` is part of this entry.
+    pub fn covers(&self, row: &SessionRow) -> bool {
+        self.key() == app_key(&row.app_name, &row.product, &row.site)
+    }
+}
+
+fn label(config: &Config, row: &SessionRow) -> String {
+    config.label(&row.app_name, row.product.as_deref(), row.site.as_deref())
+}
+
+/// Totals per program and site, longest first.
 pub fn rank_apps(config: &Config, rows: &[SessionRow]) -> Vec<AppEntry> {
-    let mut apps: BTreeMap<String, (&str, i64, usize)> = BTreeMap::new();
+    let mut apps: BTreeMap<AppKey, (&SessionRow, i64, usize)> = BTreeMap::new();
     for row in tracked(config, rows) {
         let app = apps
-            .entry(row.app_name.to_lowercase())
-            .or_insert((&row.app_name, 0, 0));
+            .entry(app_key(&row.app_name, &row.product, &row.site))
+            .or_insert((row, 0, 0));
         app.1 += row.duration_secs;
         app.2 += 1;
     }
     let active: i64 = apps.values().map(|app| app.1).sum();
     let mut ranking: Vec<AppEntry> = apps
         .into_values()
-        .map(|(name, total_secs, sessions)| AppEntry {
-            app_name: name.to_owned(),
-            display_name: config.display_name(name).to_owned(),
+        .map(|(row, total_secs, sessions)| AppEntry {
+            app_name: row.app_name.clone(),
+            product: row.product.clone(),
+            site: row.site.clone(),
+            display_name: label(config, row),
             total_secs,
             total: format_duration(total_secs),
             percent: round1(total_secs as f64 * 100.0 / active as f64),
@@ -207,6 +248,27 @@ pub fn rank_apps(config: &Config, rows: &[SessionRow]) -> Vec<AppEntry> {
     ranking
 }
 
+/// Background audio entries, longest first, without blacklisted programs.
+pub fn rank_audio(config: &Config, rows: &[AudioRow]) -> Vec<AudioEntry> {
+    let mut entries: Vec<AudioEntry> = rows
+        .iter()
+        .filter(|row| row.secs > 0 && !config.is_blacklisted(&row.app_name))
+        .map(|row| AudioEntry {
+            app_name: row.app_name.clone(),
+            product: row.product.clone(),
+            display_name: config.label(&row.app_name, row.product.as_deref(), None),
+            total_secs: row.secs,
+            total: format_duration(row.secs),
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.total_secs
+            .cmp(&a.total_secs)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    entries
+}
+
 fn local(timestamp: i64) -> DateTime<Local> {
     Local
         .timestamp_opt(timestamp, 0)
@@ -219,6 +281,7 @@ pub fn build_daily(
     date: NaiveDate,
     rows: &[SessionRow],
     stats: DayStats,
+    audio: &[AudioRow],
 ) -> DailyReport {
     let mut ordered: Vec<&SessionRow> = tracked(config, rows).collect();
     ordered.sort_by_key(|row| row.start_at);
@@ -234,7 +297,9 @@ pub fn build_daily(
                 duration_secs: row.duration_secs,
                 duration: format_duration(row.duration_secs),
                 app_name: row.app_name.clone(),
-                display_name: config.display_name(&row.app_name).to_owned(),
+                product: row.product.clone(),
+                site: row.site.clone(),
+                display_name: label(config, row),
             }
         })
         .collect();
@@ -253,6 +318,7 @@ pub fn build_daily(
         },
         apps: rank_apps(config, rows),
         timeline,
+        background_audio: rank_audio(config, audio),
     }
 }
 
@@ -262,6 +328,7 @@ pub fn build_weekly(
     rows: &[SessionRow],
     stats: DayStats,
     previous_rows: &[SessionRow],
+    audio: &[AudioRow],
 ) -> WeeklyReport {
     let (monday, sunday) = week_bounds(date);
     let days: Vec<DayTotal> = monday
@@ -291,7 +358,7 @@ pub fn build_weekly(
         .map(|entry| {
             let previous_secs = previous
                 .iter()
-                .find(|app| app.app_name.eq_ignore_ascii_case(&entry.app_name))
+                .find(|app| app.key() == entry.key())
                 .map_or(0, |app| app.total_secs);
             WeeklyApp {
                 hours: round1(entry.total_secs as f64 / 3600.0),
@@ -332,12 +399,29 @@ pub fn build_weekly(
             delta_percent: percent_change(active_secs, previous_active_secs),
             delta: format_delta(active_secs, previous_active_secs),
         },
+        background_audio: rank_audio(config, audio),
     }
 }
 
 /// Keeps a name from breaking a Markdown table.
 fn cell(text: &str) -> String {
     text.replace('|', "\\|")
+}
+
+/// Appends the section, if there is anything to show.
+fn audio_markdown(md: &mut String, entries: &[AudioEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    md.push_str(
+        "\n## Background Audio\n\n\
+         Time each program had an active audio stream while another program was focused. \
+         It is not part of the active time.\n\n\
+         | App | Time |\n|---|---:|\n",
+    );
+    for entry in entries {
+        let _ = writeln!(md, "| {} | {} |", cell(&entry.display_name), entry.total);
+    }
 }
 
 fn daily_markdown(report: &DailyReport, json_file: &str) -> String {
@@ -360,6 +444,7 @@ fn daily_markdown(report: &DailyReport, json_file: &str) -> String {
     );
     if report.apps.is_empty() {
         md.push_str("\nNo activity was recorded for this day.\n");
+        audio_markdown(&mut md, &report.background_audio);
         return md;
     }
     md.push_str(
@@ -392,6 +477,7 @@ fn daily_markdown(report: &DailyReport, json_file: &str) -> String {
             cell(&interval.display_name)
         );
     }
+    audio_markdown(&mut md, &report.background_audio);
     md
 }
 
@@ -463,6 +549,7 @@ fn weekly_markdown(report: &WeeklyReport, json_file: &str) -> String {
     for day in &report.days {
         let _ = writeln!(md, "| {} | {} |", day.date, day.active);
     }
+    audio_markdown(&mut md, &report.background_audio);
     md
 }
 
@@ -502,7 +589,8 @@ pub fn generate(
         Period::Day(date) => {
             let rows = db.sessions_between(date, date)?;
             let stats = db.stats_between(date, date)?;
-            let mut report = build_daily(config, date, &rows, stats);
+            let audio = db.audio_between(date, date)?;
+            let mut report = build_daily(config, date, &rows, stats, &audio);
             report.generated_at = generated_at;
             (Built::Daily(report), date.to_string())
         }
@@ -511,7 +599,8 @@ pub fn generate(
             let rows = db.sessions_between(monday, sunday)?;
             let stats = db.stats_between(monday, sunday)?;
             let previous = db.sessions_between(monday - Days::new(7), sunday - Days::new(7))?;
-            let mut report = build_weekly(config, date, &rows, stats, &previous);
+            let audio = db.audio_between(monday, sunday)?;
+            let mut report = build_weekly(config, date, &rows, stats, &previous, &audio);
             report.generated_at = generated_at;
             report.week_in_progress = now.date_naive() <= sunday;
             (Built::Weekly(report), week_label(date))

@@ -1,7 +1,7 @@
-//! Windows polling, AFK rules, the session merge and batched writes.
+//! Windows polling, AFK rules, the session merge, background audio and batched writes.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 
 use crate::{
     config::Config,
-    db::{DayStats, Db, ReportRow, SessionRow},
+    db::{AudioRow, DayStats, Db, ReportRow, SessionRow},
     report::{self, Period},
 };
 
@@ -26,11 +26,34 @@ const MAX_TICK_GAP: Duration = Duration::from_secs(15);
 /// Tolerance for jitter between the wall clock and the monotonic clock.
 const GAP_TOLERANCE_MS: i64 = 1000;
 
+/// A running program. Browsers carry their product name, as several share an executable name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub name: String,
+    pub product: Option<String>,
+}
+
+/// Lower-cased executable name and product.
+type ProgramKey = (String, Option<String>);
+
+impl Program {
+    /// Equal for the same program, whatever the letter case of its executable.
+    fn key(name: &str, product: Option<&str>) -> ProgramKey {
+        (name.to_lowercase(), product.map(str::to_owned))
+    }
+}
+
 /// One observation of the desktop.
 #[derive(Debug, Clone, Default)]
 pub struct Sample {
     /// Executable name of the focused window, if any.
     pub app: Option<String>,
+    /// Product name of the focused program, if it is a browser.
+    pub product: Option<String>,
+    /// Name from the browser rule matching the focused window.
+    pub site: Option<String>,
+    /// Programs with an active audio session, focused or not.
+    pub background_audio: Vec<Program>,
     /// Time since the last mouse or keyboard input.
     pub idle: Duration,
     pub fullscreen: bool,
@@ -48,6 +71,8 @@ pub fn lock(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 struct Tracked {
     id: Option<i64>,
     app: String,
+    product: Option<String>,
+    site: Option<String>,
     day: NaiveDate,
     start: DateTime<Local>,
     end: DateTime<Local>,
@@ -60,6 +85,8 @@ impl Tracked {
         SessionRow {
             id: self.id,
             app_name: self.app.clone(),
+            product: self.product.clone(),
+            site: self.site.clone(),
             day: self.day,
             start_at: self.start.timestamp(),
             end_at: self.end.timestamp(),
@@ -83,7 +110,9 @@ pub struct Engine {
     paused: bool,
     sessions: Vec<Tracked>,
     pending: BTreeMap<NaiveDate, Pending>,
-    last_app: Option<String>,
+    /// Background audio not yet written, by day and `Program::key`.
+    pending_audio: BTreeMap<(NaiveDate, ProgramKey), (String, Duration)>,
+    last_program: Option<ProgramKey>,
     last_poll: Option<Instant>,
     last_flush: Option<Instant>,
     last_seen: Option<DateTime<Local>>,
@@ -98,7 +127,8 @@ impl Engine {
             paused: false,
             sessions: Vec::new(),
             pending: BTreeMap::new(),
-            last_app: None,
+            pending_audio: BTreeMap::new(),
+            last_program: None,
             last_poll: None,
             last_flush: None,
             last_seen: None,
@@ -154,8 +184,10 @@ impl Engine {
             if afk {
                 self.pending.entry(now.date_naive()).or_default().afk += delta;
             } else if let Some(app) = app {
-                self.record(app, now, delta);
+                self.record(app, &sample, now, delta);
             }
+            // A separate metric: it is counted whether or not the user is away.
+            self.record_audio(&sample, now.date_naive(), delta);
         }
 
         if mono.saturating_duration_since(last_flush) >= FLUSH_INTERVAL {
@@ -164,7 +196,29 @@ impl Engine {
         Ok(())
     }
 
-    fn record(&mut self, app: &str, now: DateTime<Local>, delta: Duration) {
+    fn record_audio(&mut self, sample: &Sample, day: NaiveDate, delta: Duration) {
+        let focused = sample
+            .app
+            .as_deref()
+            .map(|app| Program::key(app, sample.product.as_deref()));
+        let mut counted = BTreeSet::new();
+        for program in &sample.background_audio {
+            let key = Program::key(&program.name, program.product.as_deref());
+            if Some(&key) == focused.as_ref()
+                || self.config.is_blacklisted(&program.name)
+                || !counted.insert(key.clone())
+            {
+                continue;
+            }
+            let entry = self
+                .pending_audio
+                .entry((day, key))
+                .or_insert_with(|| (program.name.clone(), Duration::ZERO));
+            entry.1 += delta;
+        }
+    }
+
+    fn record(&mut self, app: &str, sample: &Sample, now: DateTime<Local>, delta: Duration) {
         let day = now.date_naive();
         let mut from = now - chrono::Duration::milliseconds(delta.as_millis() as i64);
         // Sessions never cross midnight.
@@ -176,24 +230,27 @@ impl Engine {
             from = from.max(midnight);
         }
 
+        // Changing tabs changes the site, not the program, so it is not a switch.
+        let program = Program::key(app, sample.product.as_deref());
         if self
-            .last_app
-            .as_deref()
-            .is_some_and(|last| !last.eq_ignore_ascii_case(app))
+            .last_program
+            .as_ref()
+            .is_some_and(|last| *last != program)
         {
             self.pending.entry(day).or_default().switches += 1;
         }
-        self.last_app = Some(app.to_owned());
+        self.last_program = Some(program);
 
         let gap_secs = i64::try_from(self.config.session_merge_gap_secs).unwrap_or(i64::MAX);
         let max_gap_ms = gap_secs
             .saturating_mul(1000)
             .saturating_add(GAP_TOLERANCE_MS);
-        let latest = self
-            .sessions
-            .iter_mut()
-            .rev()
-            .find(|session| session.day == day && session.app.eq_ignore_ascii_case(app));
+        let latest = self.sessions.iter_mut().rev().find(|session| {
+            session.day == day
+                && session.app.eq_ignore_ascii_case(app)
+                && session.product == sample.product
+                && session.site == sample.site
+        });
         match latest {
             Some(session) if (from - session.end).num_milliseconds() <= max_gap_ms => {
                 session.end = session.end.max(now);
@@ -203,6 +260,8 @@ impl Engine {
             _ => self.sessions.push(Tracked {
                 id: None,
                 app: app.to_owned(),
+                product: sample.product.clone(),
+                site: sample.site.clone(),
                 day,
                 start: from,
                 end: now,
@@ -238,9 +297,15 @@ impl Engine {
             })
             .filter(|(_, stats)| *stats != DayStats::default())
             .collect();
+        let audio: Vec<(NaiveDate, AudioRow)> = self
+            .pending_audio
+            .iter()
+            .map(|((day, key), (name, time))| (*day, audio_row(name, key, *time)))
+            .filter(|(_, row)| row.secs > 0)
+            .collect();
 
-        if !rows.is_empty() || !deltas.is_empty() {
-            let ids = self.db.write_batch(&rows, &deltas)?;
+        if !rows.is_empty() || !deltas.is_empty() || !audio.is_empty() {
+            let ids = self.db.write_batch(&rows, &deltas, &audio)?;
             for (&index, id) in dirty.iter().zip(ids) {
                 self.sessions[index].id = Some(id);
                 self.sessions[index].dirty = false;
@@ -254,6 +319,13 @@ impl Engine {
             }
             self.pending
                 .retain(|_, pending| !pending.afk.is_zero() || pending.switches != 0);
+            for (day, row) in audio {
+                let key = (day, Program::key(&row.app_name, row.product.as_deref()));
+                if let Some((_, time)) = self.pending_audio.get_mut(&key) {
+                    *time -= Duration::from_secs(row.secs as u64);
+                }
+            }
+            self.pending_audio.retain(|_, (_, time)| !time.is_zero());
         }
 
         // Forget sessions that can no longer be continued.
@@ -275,6 +347,27 @@ impl Engine {
     ) -> Result<ReportRow> {
         self.flush()?;
         report::generate(&mut self.db, &self.config, dir, period, now)
+    }
+
+    /// Stored background audio for one day plus what has not been written yet, longest first.
+    pub fn day_audio(&self, day: NaiveDate) -> Result<Vec<AudioRow>> {
+        let mut rows = self.db.audio_between(day, day)?;
+        for ((pending_day, key), (name, time)) in &self.pending_audio {
+            if *pending_day != day {
+                continue;
+            }
+            let pending = audio_row(name, key, *time);
+            match rows
+                .iter_mut()
+                .find(|row| Program::key(&row.app_name, row.product.as_deref()) == *key)
+            {
+                Some(row) => row.secs += pending.secs,
+                None => rows.push(pending),
+            }
+        }
+        rows.retain(|row| row.secs > 0 && !self.config.is_blacklisted(&row.app_name));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.secs));
+        Ok(rows)
     }
 
     /// Stored data for one day merged with what has not been written yet.
@@ -299,6 +392,14 @@ impl Engine {
             stats.switch_count += pending.switches;
         }
         Ok((rows, stats))
+    }
+}
+
+fn audio_row(name: &str, key: &ProgramKey, time: Duration) -> AudioRow {
+    AudioRow {
+        app_name: name.to_owned(),
+        product: key.1.clone(),
+        secs: time.as_secs() as i64,
     }
 }
 

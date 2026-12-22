@@ -15,7 +15,7 @@ use eframe::egui::{self, Color32, RichText, ViewportCommand};
 
 use crate::{
     config::Config,
-    db::{DayStats, ReportRow, SessionRow},
+    db::{AudioRow, DayStats, ReportRow, SessionRow},
     report::{self, AppEntry, Period},
     tracker::{lock, SharedEngine},
     tray::{self, Tray, TrayCommand},
@@ -65,6 +65,8 @@ impl SettingsForm {
             blacklist: lines(&self.blacklist),
             afk_exempt: lines(&self.afk_exempt),
             aliases: base.aliases.clone(),
+            browsers: base.browsers.clone(),
+            browser_rules: base.browser_rules.clone(),
         }
     }
 }
@@ -90,6 +92,7 @@ struct TodayView {
     active_secs: i64,
     stats: DayStats,
     rows: Vec<TodayRow>,
+    background_audio: Option<String>,
 }
 
 fn clock(timestamp: i64) -> String {
@@ -100,13 +103,18 @@ fn clock(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
-fn today_view(config: &Config, sessions: &[SessionRow], stats: DayStats) -> TodayView {
+fn today_view(
+    config: &Config,
+    sessions: &[SessionRow],
+    stats: DayStats,
+    audio: &[AudioRow],
+) -> TodayView {
     let rows: Vec<TodayRow> = report::rank_apps(config, sessions)
         .into_iter()
         .map(|app| {
             let last_interval = sessions
                 .iter()
-                .filter(|session| session.app_name.eq_ignore_ascii_case(&app.app_name))
+                .filter(|session| app.covers(session))
                 .max_by_key(|session| session.end_at)
                 .map(|session| format!("{} - {}", clock(session.start_at), clock(session.end_at)))
                 .unwrap_or_default();
@@ -117,7 +125,16 @@ fn today_view(config: &Config, sessions: &[SessionRow], stats: DayStats) -> Toda
         active_secs: rows.iter().map(|row| row.app.total_secs).sum(),
         stats,
         rows,
+        background_audio: audio_line(config, audio),
     }
+}
+
+fn audio_line(config: &Config, audio: &[AudioRow]) -> Option<String> {
+    let programs: Vec<String> = report::rank_audio(config, audio)
+        .into_iter()
+        .map(|entry| format!("{} {}", entry.display_name, entry.total))
+        .collect();
+    (!programs.is_empty()).then(|| format!("Background audio: {}", programs.join(", ")))
 }
 
 pub struct ChronoApp {
@@ -221,7 +238,7 @@ impl ChronoApp {
             self.settings
                 .apply(engine.config())
                 .save(&self.paths.config)?;
-            // Reloading also picks up aliases edited by hand since startup.
+            // Reloading also picks up aliases and browser rules edited by hand since startup.
             let config = Config::load_or_create(&self.paths.config)?;
             self.settings = SettingsForm::from_config(&config);
             engine.set_config(config);
@@ -308,9 +325,13 @@ impl ChronoApp {
             .is_none_or(|(loaded, _)| loaded.elapsed() >= REFRESH_INTERVAL);
         if stale {
             let engine = lock(&self.engine);
-            match engine.day_snapshot(Local::now().date_naive()) {
-                Ok((sessions, stats)) => {
-                    let view = today_view(engine.config(), &sessions, stats);
+            let day = Local::now().date_naive();
+            let snapshot = engine
+                .day_snapshot(day)
+                .and_then(|snapshot| Ok((snapshot, engine.day_audio(day)?)));
+            match snapshot {
+                Ok(((sessions, stats), audio)) => {
+                    let view = today_view(engine.config(), &sessions, stats, &audio);
                     self.today = Some((Instant::now(), view));
                 }
                 Err(error) => {
@@ -336,6 +357,10 @@ impl ChronoApp {
             );
             metric(ui, "App switches", &view.stats.switch_count.to_string());
         });
+        if let Some(line) = &view.background_audio {
+            ui.add_space(4.0);
+            ui.weak(line);
+        }
         ui.add_space(8.0);
         if view.rows.is_empty() {
             ui.label("Nothing tracked yet today.");
@@ -453,7 +478,7 @@ impl ChronoApp {
                 }
                 ui.add_space(8.0);
                 ui.weak(format!(
-                    "Friendly app names are set in {}",
+                    "Friendly app names and browser rules are set in {}",
                     self.paths.config.display()
                 ));
             });

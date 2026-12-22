@@ -14,6 +14,8 @@ fn row(app: &str, d: u32, hour: u32, minute: u32, secs: i64) -> SessionRow {
     SessionRow {
         id: None,
         app_name: app.into(),
+        product: None,
+        site: None,
         day: day(d),
         start_at: start,
         end_at: start + secs,
@@ -67,7 +69,7 @@ fn daily_report_ranks_apps_and_lists_intervals_in_order() {
         afk_secs: 600,
         switch_count: 4,
     };
-    let report = build_daily(&config(), day(20), &rows, stats);
+    let report = build_daily(&config(), day(20), &rows, stats, &[]);
 
     assert_eq!(report.date, "2026-12-20");
     assert_eq!(report.totals.active_secs, 3000);
@@ -95,7 +97,14 @@ fn weekly_report_compares_with_the_previous_week() {
         row("b.exe", 16, 12, 0, 3600),
     ];
     let previous = [row("a.exe", 8, 9, 0, 3600), row("c.exe", 9, 9, 0, 3600)];
-    let report = build_weekly(&config(), day(16), &rows, DayStats::default(), &previous);
+    let report = build_weekly(
+        &config(),
+        day(16),
+        &rows,
+        DayStats::default(),
+        &previous,
+        &[],
+    );
 
     assert_eq!(
         (report.start_date.as_str(), report.end_date.as_str()),
@@ -124,7 +133,7 @@ fn generating_writes_a_linked_pair_without_overwriting() {
     std::fs::write(dir.join("0002_weekly_2026-W51.json"), "keep").unwrap();
 
     let mut db = Db::open_in_memory().unwrap();
-    db.write_batch(&[row("a|b.exe", 20, 9, 0, 60)], &[])
+    db.write_batch(&[row("a|b.exe", 20, 9, 0, 60)], &[], &[])
         .unwrap();
     let now = Local.with_ymd_and_hms(2026, 12, 20, 18, 0, 0).unwrap();
     let daily = generate(&mut db, &config(), &dir, Period::Day(day(20)), now).unwrap();
@@ -152,4 +161,135 @@ fn generating_writes_a_linked_pair_without_overwriting() {
     let weekly_md = std::fs::read_to_string(dir.join(&weekly.md_file)).unwrap();
     assert!(weekly_md.contains("Compared with 2026-W50"));
     assert!(weekly_md.contains("(over 1 day with activity)"));
+}
+
+fn browsing(product: &str, site: Option<&str>, d: u32, hour: u32, secs: i64) -> SessionRow {
+    SessionRow {
+        product: Some(product.into()),
+        site: site.map(str::to_owned),
+        ..row("chrome.exe", d, hour, 0, secs)
+    }
+}
+
+fn audio(app: &str, secs: i64) -> AudioRow {
+    AudioRow {
+        app_name: app.into(),
+        product: None,
+        secs,
+    }
+}
+
+#[test]
+fn apps_are_ranked_by_product_and_site() {
+    let rows = [
+        browsing("Helium", Some("GitHub"), 20, 9, 400),
+        browsing("Helium", None, 20, 10, 300),
+        browsing("Google Chrome", Some("GitHub"), 20, 11, 200),
+        // Recorded by v1: neither product nor site is known.
+        row("chrome.exe", 20, 12, 0, 100),
+    ];
+    let report = build_daily(&config(), day(20), &rows, DayStats::default(), &[]);
+    let ranking: Vec<_> = report
+        .apps
+        .iter()
+        .map(|a| (a.display_name.as_str(), a.total_secs))
+        .collect();
+    assert_eq!(
+        ranking,
+        [
+            ("GitHub (Helium)", 400),
+            ("Helium", 300),
+            ("GitHub (Google Chrome)", 200),
+            ("chrome.exe", 100)
+        ]
+    );
+    assert_eq!(report.timeline[0].display_name, "GitHub (Helium)");
+
+    let json = serde_json::to_value(&report).unwrap();
+    for entry in [&json["apps"][0], &json["timeline"][0]] {
+        assert_eq!(entry["app_name"], "chrome.exe");
+        assert_eq!(entry["product"], "Helium");
+        assert_eq!(entry["site"], "GitHub");
+    }
+    assert!(json["apps"][3]["product"].is_null());
+    assert!(json["apps"][3]["site"].is_null());
+}
+
+#[test]
+fn the_weekly_change_compares_the_same_product_and_site() {
+    let rows = [browsing("Helium", Some("GitHub"), 14, 9, 7200)];
+    let previous = [
+        browsing("Helium", Some("GitHub"), 8, 9, 3600),
+        browsing("Helium", None, 9, 9, 3600),
+        browsing("Google Chrome", Some("GitHub"), 9, 11, 3600),
+    ];
+    let report = build_weekly(
+        &config(),
+        day(16),
+        &rows,
+        DayStats::default(),
+        &previous,
+        &[],
+    );
+    assert_eq!(report.top_apps[0].previous_secs, 3600);
+}
+
+#[test]
+fn background_audio_is_reported_apart_from_active_time() {
+    let rows = [row("eldenring.exe", 20, 9, 0, 600)];
+    let heard = [
+        audio("eldenring.exe", 120),
+        audio("Bitwarden.exe", 90),
+        audio("Discord.exe", 300),
+    ];
+    let daily = build_daily(&config(), day(20), &rows, DayStats::default(), &heard);
+    assert_eq!(daily.totals.active_secs, 600);
+    let entries: Vec<_> = daily
+        .background_audio
+        .iter()
+        .map(|a| (a.display_name.as_str(), a.total_secs, a.total.as_str()))
+        .collect();
+    // Longest first, friendly names, and no blacklisted programs.
+    assert_eq!(
+        entries,
+        [("Discord.exe", 300, "5m"), ("Elden Ring", 120, "2m")]
+    );
+    let weekly = build_weekly(&config(), day(20), &rows, DayStats::default(), &[], &heard);
+    assert_eq!(weekly.totals.active_secs, 600);
+    assert_eq!(weekly.background_audio.len(), 2);
+}
+
+#[test]
+fn generated_reports_contain_stored_background_audio() {
+    let dir = std::env::temp_dir().join(format!("chronolog-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::open_in_memory().unwrap();
+    // Two days of one week, and nothing focused at all.
+    let heard = [
+        (day(19), audio("Discord.exe", 60)),
+        (day(20), audio("Discord.exe", 120)),
+    ];
+    db.write_batch(&[], &[], &heard).unwrap();
+    let now = Local.with_ymd_and_hms(2026, 12, 20, 18, 0, 0).unwrap();
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+
+    let daily = generate(&mut db, &config(), &dir, Period::Day(day(20)), now).unwrap();
+    let md = read(&daily.md_file);
+    assert!(md.contains("No activity was recorded for this day."));
+    assert!(md.contains("## Background Audio"));
+    assert!(md.contains("| Discord.exe | 2m |"));
+    let json: serde_json::Value = serde_json::from_str(&read(&daily.json_file)).unwrap();
+    assert_eq!(json["background_audio"][0]["total_secs"], 120);
+
+    let weekly = generate(&mut db, &config(), &dir, Period::Week(day(20)), now).unwrap();
+    assert!(read(&weekly.md_file).contains("| Discord.exe | 3m |"));
+}
+
+#[test]
+fn reports_without_background_audio_have_an_empty_list_and_no_section() {
+    let rows = [row("a.exe", 20, 9, 0, 60)];
+    let report = build_daily(&config(), day(20), &rows, DayStats::default(), &[]);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["background_audio"], serde_json::json!([]));
+    assert!(!daily_markdown(&report, "x.json").contains("Background Audio"));
 }

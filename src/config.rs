@@ -17,6 +17,10 @@ pub struct Config {
     pub afk_exempt: Vec<String>,
     /// Lower-cased executable name to friendly display name.
     pub aliases: BTreeMap<String, String>,
+    /// Executables treated as web browsers.
+    pub browsers: Vec<String>,
+    /// Lower-cased title fragment to the site name that is recorded.
+    pub browser_rules: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -25,9 +29,22 @@ impl Default for Config {
         Self {
             afk_timeout_secs: 300,
             session_merge_gap_secs: 60,
-            blacklist: list(&["Bitwarden.exe", "bitwarden.exe", "LockApp.exe"]),
+            blacklist: list(&[
+                "Bitwarden.exe",
+                "bitwarden.exe",
+                "LockApp.exe",
+                "chronolog.exe",
+            ]),
             afk_exempt: list(&["mpv.exe", "vlc.exe", "discord.exe"]),
             aliases: BTreeMap::new(),
+            browsers: list(&[
+                "chrome.exe",
+                "helium.exe",
+                "msedge.exe",
+                "brave.exe",
+                "firefox.exe",
+            ]),
+            browser_rules: BTreeMap::new(),
         }
     }
 }
@@ -41,6 +58,8 @@ struct RawConfig {
     blacklist: Vec<String>,
     afk_exempt: Vec<String>,
     aliases: toml::Table,
+    browsers: Vec<String>,
+    browser_rules: toml::Table,
 }
 
 impl Default for RawConfig {
@@ -52,12 +71,16 @@ impl Default for RawConfig {
             blacklist: config.blacklist,
             afk_exempt: config.afk_exempt,
             aliases: toml::Table::new(),
+            browsers: config.browsers,
+            browser_rules: toml::Table::new(),
         }
     }
 }
 
 /// An unquoted `game.exe = "Game"` is a nested table in TOML, so join the key parts back.
-fn flatten_aliases(
+/// Keys are lower-cased. `kind` names the entry in error messages.
+fn flatten_names(
+    kind: &str,
     prefix: &str,
     table: &toml::Table,
     out: &mut BTreeMap<String, String>,
@@ -69,11 +92,11 @@ fn flatten_aliases(
             format!("{prefix}.{key}")
         };
         match entry {
-            toml::Value::String(alias) => {
-                out.insert(name.to_lowercase(), alias.clone());
+            toml::Value::String(text) => {
+                out.insert(name.to_lowercase(), text.clone());
             }
-            toml::Value::Table(nested) => flatten_aliases(&name, nested, out)?,
-            _ => bail!("the alias for {name:?} must be text in quotes"),
+            toml::Value::Table(nested) => flatten_names(kind, &name, nested, out)?,
+            _ => bail!("the {kind} for {name:?} must be text in quotes"),
         }
     }
     Ok(())
@@ -91,13 +114,23 @@ impl Config {
             bail!("afk_timeout_secs must be at least 1");
         }
         let mut aliases = BTreeMap::new();
-        flatten_aliases("", &raw.aliases, &mut aliases)?;
+        flatten_names("alias", "", &raw.aliases, &mut aliases)?;
+        let mut browser_rules = BTreeMap::new();
+        flatten_names("browser rule", "", &raw.browser_rules, &mut browser_rules)?;
+        if browser_rules
+            .iter()
+            .any(|(pattern, site)| pattern.trim().is_empty() || site.trim().is_empty())
+        {
+            bail!("browser rules need both a title fragment and a site name");
+        }
         Ok(Self {
             afk_timeout_secs: raw.afk_timeout_secs,
             session_merge_gap_secs: raw.session_merge_gap_secs,
             blacklist: raw.blacklist,
             afk_exempt: raw.afk_exempt,
             aliases,
+            browsers: raw.browsers,
+            browser_rules,
         })
     }
 
@@ -117,7 +150,7 @@ impl Config {
             .with_context(|| format!("{} is not a valid configuration file", path.display()))
     }
 
-    /// Writes the settings editable in the app, keeping comments and aliases.
+    /// Writes the settings editable in the app, keeping comments, aliases and browser rules.
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -152,6 +185,37 @@ impl Config {
         self.aliases
             .get(&app.to_lowercase())
             .map_or(app, String::as_str)
+    }
+
+    /// The name shown for a recorded program, and for the site if a browser rule matched.
+    /// A resolved product wins over the executable, which several products can share.
+    pub fn label(&self, app: &str, product: Option<&str>, site: Option<&str>) -> String {
+        let program = self.display_name(product.unwrap_or(app));
+        match site {
+            Some(site) => format!("{site} ({program})"),
+            None => program.to_owned(),
+        }
+    }
+
+    pub fn is_browser(&self, app: &str) -> bool {
+        contains_ignore_case(&self.browsers, app)
+    }
+
+    /// Whether the window title of `app` needs to be looked at.
+    pub fn wants_title(&self, app: &str) -> bool {
+        !self.browser_rules.is_empty() && self.is_browser(app) && !self.is_blacklisted(app)
+    }
+
+    /// The site of the most specific (longest) browser rule found in `title`.
+    pub fn site_for(&self, title: &str) -> Option<&str> {
+        let title = title.to_lowercase();
+        self.browser_rules
+            .iter()
+            .filter(|(pattern, _)| title.contains(pattern.as_str()))
+            // `rev` makes the alphabetically first pattern win a tie.
+            .rev()
+            .max_by_key(|(pattern, _)| pattern.chars().count())
+            .map(|(_, site)| site.as_str())
     }
 }
 

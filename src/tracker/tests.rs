@@ -274,3 +274,114 @@ fn a_failed_write_stays_reported_until_a_write_succeeds() {
     assert_eq!(sim.engine.last_error, None);
     assert_eq!(sim.stored()[0].duration_secs, 36);
 }
+
+fn browser(product: &str, site: Option<&str>) -> Sample {
+    Sample {
+        product: Some(product.into()),
+        site: site.map(str::to_owned),
+        ..app("chrome.exe")
+    }
+}
+
+fn program(name: &str, product: Option<&str>) -> Program {
+    Program {
+        name: name.into(),
+        product: product.map(str::to_owned),
+    }
+}
+
+fn playing(focused: Sample, background: &[Program]) -> Sample {
+    Sample {
+        background_audio: background.to_vec(),
+        ..focused
+    }
+}
+
+/// `(product, site, seconds)` per session.
+fn sites(sim: &Sim) -> Vec<(Option<String>, Option<String>, i64)> {
+    sim.today()
+        .0
+        .into_iter()
+        .map(|s| (s.product, s.site, s.duration_secs))
+        .collect()
+}
+
+fn audio_secs(sim: &Sim) -> Vec<(String, Option<String>, i64)> {
+    sim.engine
+        .day_audio(sim.now.date_naive())
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.app_name, a.product, a.secs))
+        .collect()
+}
+
+#[test]
+fn browsers_sharing_an_executable_are_separate_programs() {
+    let mut sim = started("a.exe");
+    sim.run(browser("Helium", None), 30);
+    sim.run(browser("Google Chrome", None), 30);
+    let helium = Some("Helium".to_owned());
+    let chrome = Some("Google Chrome".to_owned());
+    assert_eq!(sites(&sim), [(helium, None, 30), (chrome, None, 30)]);
+    assert_eq!(sim.today().1.switch_count, 1);
+}
+
+#[test]
+fn a_tab_change_splits_time_by_site_without_counting_an_app_switch() {
+    let mut sim = started("chrome.exe");
+    sim.run(browser("Helium", Some("GitHub")), 30);
+    sim.run(browser("Helium", Some("YouTube")), 30);
+    sim.run(browser("Helium", Some("GitHub")), 30);
+    let session = |site: &str, secs| (Some("Helium".to_owned()), Some(site.to_owned()), secs);
+    assert_eq!(sites(&sim), [session("GitHub", 60), session("YouTube", 30)]);
+    assert_eq!(sim.today().1.switch_count, 0);
+}
+
+#[test]
+fn background_audio_is_counted_apart_from_focused_time() {
+    let mut sim = started("game.exe");
+    let discord = program("Discord.exe", None);
+    // Several streams of one program count once; the focused program does not count.
+    let background = [discord.clone(), discord.clone(), program("game.exe", None)];
+    sim.run(playing(app("game.exe"), &background), 30);
+    assert_eq!(audio_secs(&sim), [("Discord.exe".to_owned(), None, 30)]);
+    assert_eq!(sim.durations(), owned(&[("game.exe", 30)]));
+    assert_eq!(sim.today().1.switch_count, 0);
+}
+
+#[test]
+fn another_browser_on_the_same_executable_is_background_audio() {
+    let mut sim = started("chrome.exe");
+    let background = [
+        program("chrome.exe", Some("Google Chrome")),
+        program("chrome.exe", Some("Helium")),
+    ];
+    sim.run(playing(browser("Google Chrome", None), &background), 30);
+    let helium = Some("Helium".to_owned());
+    assert_eq!(audio_secs(&sim), [("chrome.exe".to_owned(), helium, 30)]);
+}
+
+#[test]
+fn blacklisted_programs_have_no_background_audio() {
+    let mut sim = started("a.exe");
+    let background = [program("bitwarden.exe", None)];
+    sim.run(playing(app("a.exe"), &background), 30);
+    assert!(audio_secs(&sim).is_empty());
+}
+
+#[test]
+fn background_audio_is_written_once_and_not_while_paused() {
+    let mut sim = started("a.exe");
+    let background = [program("Discord.exe", None)];
+    sim.run(playing(app("a.exe"), &background), 90);
+    let total = vec![("Discord.exe".to_owned(), None, 90)];
+    // 60 seconds are stored, 30 are still pending.
+    let day = sim.now.date_naive();
+    assert_eq!(sim.engine.db.audio_between(day, day).unwrap()[0].secs, 60);
+    assert_eq!(audio_secs(&sim), total);
+
+    sim.engine.set_paused(true).unwrap();
+    sim.run(playing(app("a.exe"), &background), 30);
+    assert_eq!(audio_secs(&sim), total);
+    assert_eq!(sim.engine.db.audio_between(day, day).unwrap()[0].secs, 90);
+}
