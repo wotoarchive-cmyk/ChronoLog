@@ -2,21 +2,27 @@
 
 use std::{
     path::PathBuf,
-    sync::{
-        mpsc::{Receiver, Sender},
-        Arc,
-    },
+    sync::mpsc::{Receiver, Sender},
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Result};
 use chrono::{Days, Local, NaiveDate, TimeZone};
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::{
+    core::BOOL,
+    Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK},
+    },
+};
 
 use crate::{
     config::Config,
     db::{AudioRow, DayStats, ReportRow, SessionRow},
     report::{self, AppEntry, Period},
+    startup::{self, Startup},
     tracker::{lock, SharedEngine},
     tray::{self, Tray, TrayCommand},
 };
@@ -137,12 +143,37 @@ fn audio_line(config: &Config, audio: &[AudioRow]) -> Option<String> {
     (!programs.is_empty()).then(|| format!("Background audio: {}", programs.join(", ")))
 }
 
+/// Hides a window from the screen and the taskbar even while it counts as shown.
+fn set_cloaked(window: HWND, cloaked: bool) -> windows::core::Result<()> {
+    let value = BOOL::from(cloaked);
+    // SAFETY: `value` is a BOOL, as this attribute expects.
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    }
+}
+
+fn native_window(creation: &eframe::CreationContext<'_>) -> Option<HWND> {
+    match creation.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
 pub struct ChronoApp {
     engine: SharedEngine,
     paths: Paths,
     commands: Receiver<TrayCommand>,
     tray: Option<Tray>,
     quitting: bool,
+    /// Set until the first frame of a `--minimized` start has been hidden.
+    hide_window: bool,
+    /// The window while it is cloaked, from a `--minimized` start until it is first opened.
+    cloaked: Option<HWND>,
     tab: Tab,
     status: Option<Status>,
     today: Option<(Instant, TodayView)>,
@@ -150,6 +181,7 @@ pub struct ChronoApp {
     past_day: NaiveDate,
     past_week: NaiveDate,
     settings: SettingsForm,
+    startup: Option<(Instant, Result<Startup, String>)>,
 }
 
 impl ChronoApp {
@@ -181,6 +213,8 @@ impl ChronoApp {
             commands,
             tray,
             quitting: false,
+            hide_window: false,
+            cloaked: None,
             tab: Tab::Today,
             status,
             today: None,
@@ -188,7 +222,32 @@ impl ChronoApp {
             past_day: today,
             past_week: today,
             settings,
+            startup: None,
         }
+    }
+
+    /// Starts in the tray without the window ever appearing.
+    ///
+    /// eframe always shows the window after painting the first frame, whatever the viewport
+    /// asks for, so it is cloaked for that frame and hidden right after it.
+    fn start_hidden(&mut self, window: Option<HWND>) {
+        // Without a tray icon there would be no way to open the window.
+        if self.tray.is_some() {
+            self.hide_window = true;
+            self.cloaked = window.filter(|&window| set_cloaked(window, true).is_ok());
+        }
+    }
+
+    fn show_window(&mut self, context: &egui::Context) {
+        if let Some(window) = self.cloaked.take() {
+            let result = set_cloaked(window, false);
+            if let Err(error) = result {
+                self.report_result::<()>(Err(error.into()), |()| String::new());
+            }
+        }
+        context.send_viewport_cmd(ViewportCommand::Visible(true));
+        context.send_viewport_cmd(ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     fn report_result<T>(&mut self, result: Result<T>, success: impl FnOnce(T) -> String) {
@@ -246,6 +305,60 @@ impl ChronoApp {
         })();
         self.today = None;
         self.report_result(result, |()| "Settings saved".to_owned());
+    }
+
+    fn set_startup(&mut self, enabled: bool) {
+        self.report_result(startup::set(enabled), |()| {
+            if enabled {
+                "ChronoLog will start with Windows, hidden in the tray".to_owned()
+            } else {
+                "ChronoLog will no longer start with Windows".to_owned()
+            }
+        });
+        self.startup = None;
+    }
+
+    fn startup_setting(&mut self, ui: &mut egui::Ui) {
+        // Read again every second, because Task Manager and the installer change it too.
+        let (_, state) = match self.startup.take() {
+            Some(known) if known.0.elapsed() < REFRESH_INTERVAL => self.startup.insert(known),
+            _ => {
+                let state = startup::read().map_err(|error| format!("{error:#}"));
+                self.startup.insert((Instant::now(), state))
+            }
+        };
+        let state = state.clone();
+
+        let mut enabled = matches!(state, Ok(Startup::On | Startup::OtherCopy(_)));
+        let mut change = None;
+        if ui
+            .checkbox(&mut enabled, "Start with Windows")
+            .on_hover_text("Starts hidden in the tray when you sign in")
+            .changed()
+        {
+            change = Some(enabled);
+        }
+        match state {
+            Ok(Startup::On | Startup::Off) => {}
+            Ok(Startup::TurnedOffInWindows) => {
+                ui.weak("Turned off in Task Manager. Tick the box to turn it on again.");
+            }
+            Ok(Startup::OtherCopy(program)) => {
+                ui.colored_label(
+                    WARNING_COLOR,
+                    format!("Windows starts another copy: {program}"),
+                );
+                if ui.button("Start this copy instead").clicked() {
+                    change = Some(true);
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+        if let Some(enabled) = change {
+            self.set_startup(enabled);
+        }
     }
 
     fn open_reports_folder(&mut self) {
@@ -447,6 +560,8 @@ impl ChronoApp {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
+                self.startup_setting(ui);
+                ui.add_space(8.0);
                 egui::Grid::new("settings_numbers")
                     .num_columns(2)
                     .spacing([24.0, 8.0])
@@ -525,21 +640,19 @@ fn period_picker(
     chosen
 }
 
-fn show_window(context: &egui::Context) {
-    context.send_viewport_cmd(ViewportCommand::Visible(true));
-    context.send_viewport_cmd(ViewportCommand::Minimized(false));
-    context.send_viewport_cmd(ViewportCommand::Focus);
-}
-
 impl eframe::App for ChronoApp {
     // Runs even while the window is hidden in the tray.
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.hide_window) {
+            // Takes effect once this frame has been painted.
+            context.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 TrayCommand::Open => {
                     self.today = None;
                     self.load_reports();
-                    show_window(context);
+                    self.show_window(context);
                 }
                 TrayCommand::TogglePause => self.toggle_pause(),
                 TrayCommand::Quit => {
@@ -573,10 +686,11 @@ impl eframe::App for ChronoApp {
     }
 }
 
-/// Opens the window and blocks until the user quits.
+/// Opens the window, or only the tray icon if `minimized`, and blocks until the user quits.
 pub fn run(
     engine: SharedEngine,
     paths: Paths,
+    minimized: bool,
     sender: Sender<TrayCommand>,
     commands: Receiver<TrayCommand>,
     on_ready: impl FnOnce(egui::Context) + 'static,
@@ -586,7 +700,10 @@ pub fn run(
             .with_title("ChronoLog")
             .with_inner_size([720.0, 520.0])
             .with_min_inner_size([560.0, 380.0])
-            .with_icon(Arc::new(tray::window_icon())),
+            // Replaced in `tray::set_window_icon`.
+            .with_icon(egui::IconData::default())
+            // A hidden start must not take the focus from another program.
+            .with_active(!minimized),
         ..Default::default()
     };
     eframe::run_native(
@@ -594,13 +711,16 @@ pub fn run(
         options,
         Box::new(move |creation| {
             on_ready(creation.egui_ctx.clone());
-            Ok(Box::new(ChronoApp::new(
-                &creation.egui_ctx,
-                engine,
-                paths,
-                sender,
-                commands,
-            )))
+            let mut app = ChronoApp::new(&creation.egui_ctx, engine, paths, sender, commands);
+            let window = native_window(creation);
+            if let Some(window) = window {
+                // Cosmetic only: without it Windows shows a generic icon.
+                let _ = tray::set_window_icon(window);
+            }
+            if minimized {
+                app.start_hidden(window);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow!("could not open the window: {error}"))

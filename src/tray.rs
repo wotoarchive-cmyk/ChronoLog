@@ -8,10 +8,21 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+            LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+        },
+    },
+};
 
-const ICON_SIZE: u32 = 32;
-const ACTIVE_RGB: [u8; 3] = [52, 120, 220];
-const PAUSED_RGB: [u8; 3] = [130, 130, 130];
+/// Icons embedded in the program by `build.rs`. Each holds a drawing for every common size.
+const ACTIVE_ICON: u16 = 1;
+const PAUSED_ICON: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -20,34 +31,38 @@ pub enum TrayCommand {
     Quit,
 }
 
-/// A clock face drawn in code, so no icon file has to be shipped.
-fn icon_pixels(color: [u8; 3]) -> Vec<u8> {
-    let center = (ICON_SIZE as f32 - 1.0) / 2.0;
-    let mut pixels = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let (dx, dy) = (x as f32 - center, y as f32 - center);
-            // Hands pointing at 12 and 3.
-            let hand = (dx.abs() < 2.0 && (-11.0..=1.0).contains(&dy))
-                || (dy.abs() < 2.0 && (-1.0..=9.0).contains(&dx));
-            let alpha = if dx.hypot(dy) <= center { 255 } else { 0 };
-            let [r, g, b] = if hand { [255; 3] } else { color };
-            pixels.extend([r, g, b, alpha]);
+/// Gives the window its title bar and taskbar icons.
+///
+/// `ViewportBuilder::with_icon` takes a single bitmap and blurs it down to 16 pixels, and it is
+/// applied to whichever window is active first, which can be the tray menu after a hidden start.
+pub fn set_window_icon(window: HWND) -> Result<()> {
+    for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        // SAFETY: a number below 65536 in place of the name selects a resource by its id.
+        // The window uses the icon until the process exits, so it is never destroyed.
+        unsafe {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(
+                Some(GetModuleHandleW(None)?.into()),
+                PCWSTR(ACTIVE_ICON as usize as *const u16),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )?;
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
         }
     }
-    pixels
+    Ok(())
 }
 
-pub fn window_icon() -> egui::IconData {
-    egui::IconData {
-        rgba: icon_pixels(ACTIVE_RGB),
-        width: ICON_SIZE,
-        height: ICON_SIZE,
-    }
-}
-
-fn tray_image(color: [u8; 3]) -> Result<Icon> {
-    Ok(Icon::from_rgba(icon_pixels(color), ICON_SIZE, ICON_SIZE)?)
+/// Loads an embedded icon at the size the tray uses on this display.
+fn tray_image(id: u16) -> Result<Icon> {
+    Ok(Icon::from_resource(id, None)?)
 }
 
 pub struct Tray {
@@ -69,7 +84,7 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip("ChronoLog - Active")
-            .with_icon(tray_image(ACTIVE_RGB)?)
+            .with_icon(tray_image(ACTIVE_ICON)?)
             .build()?;
 
         // Handlers wake the window's event loop, which may be asleep while hidden.
@@ -119,14 +134,14 @@ impl Tray {
             return;
         }
         self.paused = paused;
-        let (item, tooltip, color) = if paused {
-            ("Resume Tracking", "ChronoLog - Paused", PAUSED_RGB)
+        let (item, tooltip, icon) = if paused {
+            ("Resume Tracking", "ChronoLog - Paused", PAUSED_ICON)
         } else {
-            ("Pause Tracking", "ChronoLog - Active", ACTIVE_RGB)
+            ("Pause Tracking", "ChronoLog - Active", ACTIVE_ICON)
         };
         self.pause_item.set_text(item);
         // Cosmetic only: a failure here leaves the previous tooltip or icon.
         let _ = self.icon.set_tooltip(Some(tooltip));
-        let _ = self.icon.set_icon(tray_image(color).ok());
+        let _ = self.icon.set_icon(tray_image(icon).ok());
     }
 }

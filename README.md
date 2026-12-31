@@ -30,37 +30,45 @@ Written in Rust with `egui`/`eframe`, a tray icon and SQLite.
 
 ## Install
 
-There is no ready-made download yet, so you build the program once from source. It takes a
-few minutes.
+There is no ready-made download yet, so the installer builds the program from source. It takes
+a few minutes the first time.
 
-### 1. Install the tools
+### 1. Get the tools
 
 - Windows 10 or 11 (developed and tested on Windows 11)
 - [Rust](https://rustup.rs), stable, MSVC toolchain, version 1.95 or newer
 - [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) (or Visual Studio)
   with **Desktop development with C++**
-- [Git](https://git-scm.com/download/win), or download the source as a ZIP file
 
-### 2. Build
+### 2. Get ChronoLog and install it
 
-In PowerShell:
+1. Download the source as a ZIP file and extract it, or run
+   `git clone https://github.com/wotoarchive-cmyk/ChronoLog.git`.
+2. Double-click **`Install-ChronoLog.cmd`** in that folder.
 
-```powershell
-git clone https://github.com/wotoarchive-cmyk/ChronoLog.git
-cd ChronoLog
-cargo build --release
-```
+No administrator rights are needed. The installer:
 
-### 3. Run
+- copies the program to `%LOCALAPPDATA%\ChronoLog\chronolog.exe`
+- adds ChronoLog to the Start menu
+- makes it start with Windows, hidden in the tray
+- starts it: with its window the first time, in the tray after an update
 
-```powershell
-.\target\release\chronolog.exe
-```
+**To update,** get the new source and double-click `Install-ChronoLog.cmd` again. A running
+ChronoLog is closed and started again. Your settings, tracked time and reports are never touched.
 
-`chronolog.exe` is a single file. You can copy it anywhere and start it by double-clicking.
+### Installer options
 
-To start it with Windows, press `Win+R`, run `shell:startup` and put a shortcut to
-`chronolog.exe` in that folder.
+In PowerShell, `.\Install-ChronoLog.cmd` accepts the same options as `install.ps1`:
+
+| Option | Effect |
+|---|---|
+| `-NoStartup` | Leaves the **Start with Windows** setting as it is |
+| `-NoBuild` | Uses the `chronolog.exe` already built, or one placed next to the installer |
+| `-Uninstall` | Removes the program, the shortcut and the startup entry, and keeps your data |
+
+`chronolog.exe` is a single file. To share it, put it in a folder with `install.ps1` and
+`Install-ChronoLog.cmd`; Rust is not needed there. It also runs from any folder without
+installing.
 
 ## Everyday use
 
@@ -73,7 +81,7 @@ Tracking begins as soon as ChronoLog starts.
 | Right-click the tray icon | Open, Pause or Resume Tracking, Quit |
 | Start `chronolog.exe` again | Opens the window of the copy already running |
 
-The tray icon is blue while tracking and grey while paused. Windows may hide new tray icons
+The hourglass in the tray has blue sand while tracking and is all grey while paused. Windows may hide new tray icons
 under the `^` arrow; drag the icon onto the taskbar to keep it in view.
 
 The window has three views:
@@ -81,10 +89,20 @@ The window has three views:
 - **Today:** active time, away time, app switches, background audio and a table of programs.
 - **Reports:** reports made so far, a button to open their folder, and reports for an earlier
   day or week.
-- **Settings:** away timeout, session merge gap, blacklist and AFK-exempt programs.
+- **Settings:** start with Windows, away timeout, session merge gap, blacklist and AFK-exempt
+  programs.
 
 Reports are made when you ask for them, with **Generate Daily Report** or
 **Generate Weekly Report** at the top of the window.
+
+### Start with Windows
+
+The **Start with Windows** box in Settings takes effect at once, without pressing **Save**. It
+is the same switch as the ChronoLog entry in Task Manager, under **Startup apps**. If Windows
+would start a copy in another folder, Settings says so and offers to switch to this one.
+
+Windows starts it with `chronolog.exe --minimized`, which begins tracking without opening the
+window. If ChronoLog is already running, `--minimized` does nothing.
 
 ### How time is counted
 
@@ -164,7 +182,7 @@ Everything is in `%APPDATA%\ChronoLog\`:
 | `reports\` | Generated reports |
 
 Set the `CHRONOLOG_DATA_DIR` environment variable to use a different folder, for example to
-try things out without touching your real data.
+try things out without touching your real data. It runs next to your normal ChronoLog.
 
 ### File names
 
@@ -222,7 +240,7 @@ AI assistant or another person, you are sharing that information with them.
 | Nothing new is recorded | Check the tray icon: grey means paused. Choose **Resume Tracking**. |
 | I cannot see the tray icon | Look under the `^` arrow on the taskbar. Starting `chronolog.exe` again also opens the window. |
 | "Not a valid configuration file" at start | Fix the line named in the message. ChronoLog will not start with a broken file, so a typo can never cause a blacklisted program to be tracked. |
-| `cargo build` says access is denied | ChronoLog is still running. Quit it from the tray and build again. |
+| `cargo build` says access is denied | ChronoLog is running from `target\release`. Quit it from the tray and build again, or use the installer. |
 | A program is in Background Audio but I heard nothing | It counts while a program holds an audio stream open, which can be silent. Blacklist the program to leave it out. |
 | Old browser time shows as `chrome.exe` | Version 1 did not record which browser it was. Those rows are kept as they are. |
 
@@ -240,7 +258,7 @@ Other things worth knowing:
 
 ### Upgrading from version 1
 
-- Quit ChronoLog from the tray before replacing or rebuilding it.
+- Quit ChronoLog from the tray before installing, so that the last minute is saved.
 - The database is upgraded on first start. Existing rows are not rewritten.
 - In the first weekly report afterwards, browser entries show as `(new)`, because earlier
   browser time is listed as `chrome.exe`.
@@ -266,7 +284,14 @@ cargo fmt --check
 | `src/tracker/probe.rs` | Windows API calls |
 | `src/report.rs` | Markdown and JSON reports |
 | `src/ui.rs` | Window (`egui`) |
-| `src/tray.rs` | Tray icon and menu |
+| `src/tray.rs` | Tray icon and menu, window icon |
+| `src/startup.rs` | Start with Windows, `--minimized` |
+| `build.rs` | Embeds the icons in `chronolog.exe` |
+| `install.ps1`, `Install-ChronoLog.cmd` | Installer |
+| `assets/*.svg`, `assets/small/*.svg` | Icon drawings; `small` has one per size up to 48 pixels |
 
-Tests are in a `tests.rs` file in the folder named after the module; those for `probe.rs` are
-at the end of that file.
+After changing a drawing, build the `.ico` files again with
+`cargo run --release --manifest-path assets/generator/Cargo.toml`.
+
+Tests are in a `tests.rs` file in the folder named after the module; those for `probe.rs` and
+`main.rs` are at the end of those files.

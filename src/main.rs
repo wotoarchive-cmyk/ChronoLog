@@ -6,11 +6,13 @@
 mod config;
 mod db;
 mod report;
+mod startup;
 mod tracker;
 mod tray;
 mod ui;
 
 use std::{
+    ffi::OsStr,
     fs,
     path::PathBuf,
     sync::{
@@ -41,38 +43,67 @@ use crate::{
     tray::TrayCommand,
 };
 
+const DATA_DIR_VARIABLE: &str = "CHRONOLOG_DATA_DIR";
+
 /// `%APPDATA%\ChronoLog`, or `CHRONOLOG_DATA_DIR` for a separate test profile.
 fn data_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("CHRONOLOG_DATA_DIR") {
+    if let Some(dir) = std::env::var_os(DATA_DIR_VARIABLE) {
         return Ok(dir.into());
     }
     let base = BaseDirs::new().context("could not find the AppData folder")?;
     Ok(base.data_dir().join("ChronoLog"))
 }
 
-/// Returns the "show your window" event of this instance,
-/// or `None` after signalling an instance that is already running.
-fn single_instance() -> Result<Option<HANDLE>> {
-    // SAFETY: creates (or opens) a named event; the handle lives until the process exits.
+/// Named events other processes use to reach the running copy.
+struct InstanceEvents {
+    /// Set when ChronoLog is started a second time.
+    show: HANDLE,
+    /// Set by `install.ps1`, so that nothing unsaved is lost when the program is replaced.
+    quit: HANDLE,
+}
+
+/// A separate data folder counts as a separate instance.
+fn event_name(event: &str, data_dir: Option<&OsStr>) -> HSTRING {
+    let profile = data_dir
+        // Names may not contain backslashes.
+        .map(|dir| format!(".{}", dir.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_default();
+    HSTRING::from(format!("Local\\ChronoLog.{event}{profile}"))
+}
+
+/// Returns the events of this instance, or `None` when another one is already running.
+/// That one is asked to show its window, unless this is a silent start.
+fn single_instance(minimized: bool) -> Result<Option<InstanceEvents>> {
+    let data_dir = std::env::var_os(DATA_DIR_VARIABLE);
+    let name = |event| event_name(event, data_dir.as_deref());
+    // SAFETY: creates (or opens) named events; the handles live until the process exits.
     unsafe {
-        let event = CreateEventW(None, false, false, w!("Local\\ChronoLog.ShowWindow"))?;
+        let show = CreateEventW(None, false, false, &name("ShowWindow"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            SetEvent(event)?;
+            if !minimized {
+                SetEvent(show)?;
+            }
             return Ok(None);
         }
-        Ok(Some(event))
+        let quit = CreateEventW(None, false, false, &name("Quit"))?;
+        Ok(Some(InstanceEvents { show, quit }))
     }
 }
 
-/// Opens the window whenever ChronoLog is started a second time.
-fn watch_for_second_launch(event: HANDLE, sender: Sender<TrayCommand>, context: egui::Context) {
+/// Sends `command` to the window each time another process sets `event`.
+fn forward_event(
+    event: HANDLE,
+    command: TrayCommand,
+    sender: Sender<TrayCommand>,
+    context: egui::Context,
+) {
     // Handles are not `Send`, but event handles may be waited on from any thread.
     let event = event.0 as isize;
     thread::spawn(move || {
         let event = HANDLE(event as *mut _);
         // SAFETY: the event stays open for the lifetime of the process.
         while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
-            if sender.send(TrayCommand::Open).is_err() {
+            if sender.send(command).is_err() {
                 break;
             }
             context.request_repaint();
@@ -105,7 +136,8 @@ fn spawn_tracker(engine: SharedEngine) -> (Sender<()>, JoinHandle<()>) {
 }
 
 fn run() -> Result<()> {
-    let Some(show_event) = single_instance()? else {
+    let minimized = startup::is_minimized(std::env::args_os().skip(1));
+    let Some(events) = single_instance(minimized)? else {
         return Ok(());
     };
     let dir = data_dir()?;
@@ -122,10 +154,19 @@ fn run() -> Result<()> {
     let (stop, tracker) = spawn_tracker(engine.clone());
 
     let (sender, commands) = mpsc::channel();
-    let from_second_launch = sender.clone();
-    let window = ui::run(engine.clone(), paths, sender, commands, move |context| {
-        watch_for_second_launch(show_event, from_second_launch, context);
-    });
+    let external = sender.clone();
+    let window = ui::run(
+        engine.clone(),
+        paths,
+        minimized,
+        sender,
+        commands,
+        move |context| {
+            let quit_sender = external.clone();
+            forward_event(events.show, TrayCommand::Open, external, context.clone());
+            forward_event(events.quit, TrayCommand::Quit, quit_sender, context);
+        },
+    );
 
     drop(stop);
     let _ = tracker.join();
@@ -141,5 +182,19 @@ fn main() {
             MessageBoxW(None, &message, w!("ChronoLog"), MB_OK | MB_ICONERROR);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_separate_data_folder_is_a_separate_instance() {
+        assert_eq!(event_name("Quit", None), "Local\\ChronoLog.Quit");
+        assert_eq!(
+            event_name("Quit", Some(OsStr::new("C:\\Temp\\try"))),
+            "Local\\ChronoLog.Quit.C:/Temp/try"
+        );
     }
 }
