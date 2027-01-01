@@ -19,6 +19,7 @@ use windows::{
 };
 
 use crate::{
+    cleanup::{self, Folders},
     config::Config,
     db::{AudioRow, DayStats, ReportRow, SessionRow},
     export::CsvStyle,
@@ -38,6 +39,22 @@ pub struct Paths {
     pub config: PathBuf,
     pub reports: PathBuf,
     pub exports: PathBuf,
+}
+
+/// Choices for deleting old history, in days.
+const KEEP_CHOICES: [(u64, &str); 4] = [
+    (30, "30 days"),
+    (90, "3 months"),
+    (180, "6 months"),
+    (365, "1 year"),
+];
+
+/// A deletion waiting for the user to confirm it.
+#[derive(Clone, Copy)]
+struct PendingDelete {
+    before: NaiveDate,
+    days: usize,
+    files: bool,
 }
 
 /// Editable copy of the settings shown in the Settings view.
@@ -186,6 +203,8 @@ pub struct ChronoApp {
     status: Option<Status>,
     today: Option<(Instant, TodayView)>,
     reports: Vec<ReportRow>,
+    keep_days: u64,
+    pending_delete: Option<PendingDelete>,
     past_day: NaiveDate,
     past_week: NaiveDate,
     settings: SettingsForm,
@@ -227,6 +246,8 @@ impl ChronoApp {
             status,
             today: None,
             reports: Vec::new(),
+            keep_days: 365,
+            pending_delete: None,
             past_day: today,
             past_week: today,
             settings,
@@ -343,6 +364,89 @@ impl ChronoApp {
             }
         });
         self.startup = None;
+    }
+
+    fn ask_delete(&mut self) {
+        let before = cleanup::cutoff(Local::now().date_naive(), self.keep_days);
+        let days = cleanup::old_days(&lock(&self.engine).db, before);
+        match days {
+            Ok(0) => {
+                self.pending_delete = None;
+                self.report_result(Ok(()), |()| format!("Nothing older than {before}"));
+            }
+            Ok(days) => {
+                self.pending_delete = Some(PendingDelete {
+                    before,
+                    days,
+                    files: true,
+                });
+            }
+            Err(error) => self.report_result::<()>(Err(error), |()| String::new()),
+        }
+    }
+
+    fn delete_history(&mut self, pending: PendingDelete) {
+        let folders = Folders {
+            reports: &self.paths.reports,
+            exports: &self.paths.exports,
+        };
+        let result =
+            lock(&self.engine).delete_history(pending.before, pending.files.then_some(folders));
+        self.today = None;
+        self.report_result(result, |()| {
+            format!("Deleted the history before {}", pending.before)
+        });
+        self.load_reports();
+    }
+
+    fn cleanup_setting(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Delete old history");
+        ui.horizontal(|ui| {
+            ui.label("Older than");
+            let shown = KEEP_CHOICES
+                .iter()
+                .find(|(days, _)| *days == self.keep_days)
+                .map_or("", |(_, name)| name);
+            let before = self.keep_days;
+            egui::ComboBox::from_id_salt("keep_days")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (days, name) in KEEP_CHOICES {
+                        ui.selectable_value(&mut self.keep_days, days, name);
+                    }
+                });
+            // Another choice needs its own confirmation.
+            if before != self.keep_days {
+                self.pending_delete = None;
+            }
+            if ui.button("Delete...").clicked() {
+                self.ask_delete();
+            }
+        });
+        let Some(mut pending) = self.pending_delete else {
+            return;
+        };
+        ui.colored_label(
+            WARNING_COLOR,
+            format!(
+                "This deletes {} day(s) of history before {}. It cannot be undone.",
+                pending.days, pending.before
+            ),
+        );
+        ui.checkbox(
+            &mut pending.files,
+            "Also delete their reports and CSV exports (including \"Export All\" ones)",
+        );
+        self.pending_delete = Some(pending);
+        ui.horizontal(|ui| {
+            if ui.button("Delete permanently").clicked() {
+                self.pending_delete = None;
+                self.delete_history(pending);
+            }
+            if ui.button("Cancel").clicked() {
+                self.pending_delete = None;
+            }
+        });
     }
 
     fn startup_setting(&mut self, ui: &mut egui::Ui) {
@@ -639,7 +743,10 @@ impl ChronoApp {
                 if ui.button("Save").clicked() {
                     self.save_settings();
                 }
-                ui.add_space(8.0);
+                ui.add_space(12.0);
+                ui.separator();
+                self.cleanup_setting(ui);
+                ui.add_space(12.0);
                 ui.weak(format!(
                     "Friendly app names and browser rules are set in {}",
                     self.paths.config.display()

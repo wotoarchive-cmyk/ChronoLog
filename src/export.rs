@@ -19,6 +19,9 @@ use crate::{
     report::{self, DailyReport, Period},
 };
 
+/// The tables of an export, as used in the file names.
+pub const TABLES: [&str; 4] = ["days", "apps", "timeline", "background_audio"];
+
 /// How the spreadsheet on this PC expects to read a CSV file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsvStyle {
@@ -120,7 +123,7 @@ fn days(db: &Db, config: &Config, period: Option<Period>) -> Result<Vec<(NaiveDa
 
 fn tables(days: &[(NaiveDate, DailyReport)], style: CsvStyle) -> [Table; 4] {
     let mut totals = Table::new(
-        "days",
+        TABLES[0],
         style,
         &[
             "Date",
@@ -135,7 +138,7 @@ fn tables(days: &[(NaiveDate, DailyReport)], style: CsvStyle) -> [Table; 4] {
         ],
     );
     let mut apps = Table::new(
-        "apps",
+        TABLES[1],
         style,
         &[
             "Date",
@@ -150,14 +153,14 @@ fn tables(days: &[(NaiveDate, DailyReport)], style: CsvStyle) -> [Table; 4] {
         ],
     );
     let mut timeline = Table::new(
-        "timeline",
+        TABLES[2],
         style,
         &[
             "Date", "Week", "Start", "End", "Duration", "Minutes", "App", "Program", "Website",
         ],
     );
     let mut audio = Table::new(
-        "background_audio",
+        TABLES[3],
         style,
         &["Date", "Week", "App", "Program", "Time", "Hours"],
     );

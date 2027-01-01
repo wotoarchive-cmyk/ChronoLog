@@ -268,6 +268,28 @@ impl Db {
         days.map(|day| Ok(day?.parse()?)).collect()
     }
 
+    /// Deletes everything recorded before `before` and rewrites the file, so that the deleted
+    /// rows cannot be recovered from it.
+    pub fn delete_before(&mut self, before: NaiveDate) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for table in ["sessions", "daily_stats", "background_audio"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE day < ?1"),
+                [before.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        self.conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
+    /// Removes a report from the list. Its number is not used again.
+    pub fn forget_report(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM reports WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// Summed counters for `from..=to`.
     pub fn stats_between(&self, from: NaiveDate, to: NaiveDate) -> Result<DayStats> {
         Ok(self.conn.query_row(

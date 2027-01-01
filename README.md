@@ -257,6 +257,13 @@ export gets a new folder, so a file you have edited is never overwritten.
   match the language of the spreadsheet.
 - The **Week** and **App** columns are handy for filters and pivot tables.
 
+## Delete old history
+
+**Settings → Delete old history** removes everything older than 30 days, 3 months, 6 months or
+1 year, after asking you to confirm. Whole weeks are removed, so a little more than the chosen
+time is kept. By default the reports and CSV exports of that time are deleted too, including
+every **Export All** folder; files you added yourself are left alone. This cannot be undone.
+
 ## Privacy
 
 Nothing leaves your PC. ChronoLog makes no network connections.

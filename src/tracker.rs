@@ -11,6 +11,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 
 use crate::{
+    cleanup::{self, Folders},
     config::Config,
     db::{AudioRow, DayStats, Db, ReportRow, SessionRow},
     export::{self, CsvStyle},
@@ -369,6 +370,14 @@ impl Engine {
     ) -> Result<PathBuf> {
         self.flush()?;
         export::export(&self.db, &self.config, root, period, style)
+    }
+
+    /// Writes pending data, then deletes the history older than `before`.
+    pub fn delete_history(&mut self, before: NaiveDate, files: Option<Folders>) -> Result<()> {
+        self.flush()?;
+        // What could still be written back belongs to recent sessions only.
+        self.sessions.retain(|session| session.day >= before);
+        cleanup::delete_before(&mut self.db, before, files)
     }
 
     /// Creates the reports of finished days and weeks once the date has changed.
