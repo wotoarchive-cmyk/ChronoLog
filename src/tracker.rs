@@ -23,6 +23,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// A longer pause between two polls means the PC slept or stalled; that time is not counted.
 const MAX_TICK_GAP: Duration = Duration::from_secs(15);
+/// How long to wait before trying failed automatic reports again.
+const REPORT_RETRY: Duration = Duration::from_secs(600);
 /// Tolerance for jitter between the wall clock and the monotonic clock.
 const GAP_TOLERANCE_MS: i64 = 1000;
 
@@ -106,6 +108,11 @@ pub struct Engine {
     pub db: Db,
     /// Why the last write failed, shown in the window.
     pub last_error: Option<String>,
+    /// Why the last automatic report failed, shown in the window.
+    pub report_error: Option<String>,
+    /// The date for which no automatic report is left to make.
+    reports_checked: Option<NaiveDate>,
+    report_failed_at: Option<Instant>,
     config: Config,
     paused: bool,
     sessions: Vec<Tracked>,
@@ -123,6 +130,9 @@ impl Engine {
         Self {
             db,
             last_error: None,
+            report_error: None,
+            reports_checked: None,
+            report_failed_at: None,
             config,
             paused: false,
             sessions: Vec::new(),
@@ -347,6 +357,39 @@ impl Engine {
     ) -> Result<ReportRow> {
         self.flush()?;
         report::generate(&mut self.db, &self.config, dir, period, now)
+    }
+
+    /// Creates the reports of finished days and weeks once the date has changed.
+    /// Cheap to call on every poll.
+    pub fn auto_report(&mut self, dir: &Path, now: DateTime<Local>, mono: Instant) {
+        let today = now.date_naive();
+        let failed_recently = self
+            .report_failed_at
+            .is_some_and(|at| mono.saturating_duration_since(at) < REPORT_RETRY);
+        if self.reports_checked == Some(today) || failed_recently {
+            return;
+        }
+        match self.generate_due_reports(dir, now) {
+            Ok(()) => {
+                self.reports_checked = Some(today);
+                self.report_failed_at = None;
+                self.report_error = None;
+            }
+            Err(error) => {
+                self.report_failed_at = Some(mono);
+                self.report_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    fn generate_due_reports(&mut self, dir: &Path, now: DateTime<Local>) -> Result<()> {
+        self.flush()?;
+        let days = self.db.activity_days()?;
+        let reports = self.db.reports()?;
+        for period in report::due_periods(&days, &reports, now.date_naive()) {
+            report::generate(&mut self.db, &self.config, dir, period, now)?;
+        }
+        Ok(())
     }
 
     /// Stored background audio for one day plus what has not been written yet, longest first.

@@ -385,3 +385,56 @@ fn background_audio_is_written_once_and_not_while_paused() {
     assert_eq!(audio_secs(&sim), total);
     assert_eq!(sim.engine.db.audio_between(day, day).unwrap()[0].secs, 90);
 }
+
+fn reports_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("chronolog-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&dir);
+    dir
+}
+
+fn periods(sim: &Sim) -> Vec<String> {
+    let mut rows = sim.engine.db.reports().unwrap();
+    rows.reverse();
+    rows.into_iter().map(|row| row.period).collect()
+}
+
+// `Sim` starts on Sunday 2026-12-20.
+#[test]
+fn reports_appear_once_the_date_changes_even_when_paused() {
+    let dir = reports_dir("auto");
+    let mut sim = started("a.exe");
+    sim.run(app("a.exe"), 30);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert!(periods(&sim).is_empty());
+
+    sim.engine.set_paused(true).unwrap();
+    sim.advance(86_400);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert_eq!(periods(&sim), ["2026-12-20", "2026-W51"]);
+
+    sim.advance(3);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert_eq!(periods(&sim).len(), 2);
+}
+
+#[test]
+fn a_failed_automatic_report_is_shown_and_retried_ten_minutes_later() {
+    let dir = reports_dir("blocked");
+    std::fs::write(&dir, "a file where the folder should be").unwrap();
+    let mut sim = started("a.exe");
+    sim.run(app("a.exe"), 30);
+    sim.advance(86_400);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert!(sim.engine.report_error.is_some());
+
+    std::fs::remove_file(&dir).unwrap();
+    sim.advance(599);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert!(periods(&sim).is_empty());
+
+    sim.advance(1);
+    sim.engine.auto_report(&dir, sim.now, sim.mono);
+    assert_eq!(periods(&sim).len(), 2);
+    assert!(sim.engine.report_error.is_none());
+}

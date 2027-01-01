@@ -373,9 +373,13 @@ impl ChronoApp {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        let (paused, tracking_error) = {
+        let (paused, tracking_error, report_error) = {
             let engine = lock(&self.engine);
-            (engine.is_paused(), engine.last_error.clone())
+            (
+                engine.is_paused(),
+                engine.last_error.clone(),
+                engine.report_error.clone(),
+            )
         };
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -411,6 +415,12 @@ impl ChronoApp {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 format!("Could not save tracking data: {error}"),
+            );
+        }
+        if let Some(error) = report_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Could not create automatic reports: {error}"),
             );
         }
         ui.add_space(4.0);

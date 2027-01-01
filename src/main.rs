@@ -112,7 +112,7 @@ fn forward_event(
 }
 
 /// Polls Windows every few seconds until the returned sender is dropped.
-fn spawn_tracker(engine: SharedEngine) -> (Sender<()>, JoinHandle<()>) {
+fn spawn_tracker(engine: SharedEngine, reports: PathBuf) -> (Sender<()>, JoinHandle<()>) {
     let (stop, stopped) = mpsc::channel();
     let thread = thread::spawn(move || {
         let mut probe = Probe::new();
@@ -127,6 +127,8 @@ fn spawn_tracker(engine: SharedEngine) -> (Sender<()>, JoinHandle<()>) {
                 // A failed write is kept in `last_error` and retried a minute later.
                 let _ = lock(&engine).tick(Local::now(), Instant::now(), sample);
             }
+            // Also while paused: pausing stops tracking, not the reports of finished days.
+            lock(&engine).auto_report(&reports, Local::now(), Instant::now());
             if stopped.recv_timeout(POLL_INTERVAL) != Err(RecvTimeoutError::Timeout) {
                 break;
             }
@@ -151,7 +153,7 @@ fn run() -> Result<()> {
     let db = Db::open(&dir.join("chronolog.db"))?;
 
     let engine: SharedEngine = Arc::new(Mutex::new(Engine::new(db, config)));
-    let (stop, tracker) = spawn_tracker(engine.clone());
+    let (stop, tracker) = spawn_tracker(engine.clone(), paths.reports.clone());
 
     let (sender, commands) = mpsc::channel();
     let external = sender.clone();
