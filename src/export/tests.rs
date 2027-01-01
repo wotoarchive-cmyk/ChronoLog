@@ -83,11 +83,11 @@ fn a_day_exports_four_tables_in_the_regional_style() {
     let apps = lines(&folder, "2027-01-01_apps.csv");
     assert_eq!(
         apps[0],
-        "Date;Week;App;Program;Website;Time;Hours;Share;Sessions"
+        "Date;Week;App;Program;Website;Time;Hours;Share (%);Sessions"
     );
     assert_eq!(
         apps[1],
-        "2027-01-01;2026-W53;code.exe;code.exe;;1:30:00;1,50;75,0%;1"
+        "2027-01-01;2026-W53;code.exe;code.exe;;1:30:00;1,50;75,0;1"
     );
     let timeline = lines(&folder, "2027-01-01_timeline.csv");
     assert_eq!(

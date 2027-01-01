@@ -101,8 +101,8 @@ tracking is paused.
 
 - Every past day with activity gets a daily report, including older ones that are still missing.
 - A weekly report is made from Monday 00:00, so that it includes all of Sunday.
-- A report made before its day or week ended is partial, so a final one is still created.
-  Existing reports are never changed.
+- If you made a report and kept using the PC afterwards, it is partial, so a final one is
+  still created. Existing reports are never changed.
 - If a report cannot be written, the window says why and ChronoLog tries again later.
 
 You can also make one at any time, with **Generate Daily Report** or **Generate Weekly Report**
@@ -247,11 +247,14 @@ export gets a new folder, so a file you have edited is never overwritten.
 | `..._timeline.csv` | interval | date, week, start, end, duration, app, program, website |
 | `..._background_audio.csv` | day and program | date, week, app, program, time |
 
-- Times are written twice: as `h:mm:ss`, which spreadsheets can add up, and as a plain number
-  of hours or minutes for charts.
+- Times are written twice: as `h:mm:ss`, and as a plain number of hours or minutes. Use the
+  number columns for totals and charts: in Excel a sum of `h:mm:ss` cells starts again at zero
+  after 24 hours unless you format it as `[h]:mm:ss`.
 - The column separator and decimal mark follow your Windows regional settings, so the files open
-  correctly with a double click in Excel. In LibreOffice Calc or Google Sheets, check that the
-  separator detected on import is the right one.
+  correctly with a double click in Excel.
+- In LibreOffice Calc, tick **Detect special numbers** in the import window, or the `h:mm:ss`
+  columns are read as text. In Google Sheets, check that the separator and the decimal mark
+  match the language of the spreadsheet.
 - The **Week** and **App** columns are handy for filters and pivot tables.
 
 ## Privacy

@@ -243,13 +243,19 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Days with at least one session, oldest first.
-    pub fn activity_days(&self) -> Result<Vec<NaiveDate>> {
+    /// Days with at least one session, oldest first, each with the end of its last one.
+    pub fn activity_days(&self) -> Result<Vec<(NaiveDate, i64)>> {
         let mut statement = self
             .conn
-            .prepare("SELECT DISTINCT day FROM sessions ORDER BY day")?;
-        let days = statement.query_map([], |row| row.get::<_, String>(0))?;
-        days.map(|day| Ok(day?.parse()?)).collect()
+            .prepare("SELECT day, MAX(end_at) FROM sessions GROUP BY day ORDER BY day")?;
+        let days = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        days.map(|day| {
+            let (day, end) = day?;
+            Ok((day.parse()?, end))
+        })
+        .collect()
     }
 
     /// Days with anything recorded, oldest first.

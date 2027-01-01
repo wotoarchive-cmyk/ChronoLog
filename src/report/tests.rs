@@ -313,9 +313,31 @@ fn made(kind: &str, period: &str, created: NaiveDate) -> ReportRow {
     }
 }
 
+/// A day whose last activity ended at `hour`.
+fn active(day: NaiveDate, hour: u32) -> (NaiveDate, i64) {
+    let end = Local
+        .from_local_datetime(&day.and_hms_opt(hour, 0, 0).unwrap())
+        .unwrap();
+    (day, end.timestamp())
+}
+
+#[test]
+fn a_report_that_misses_nothing_counts_whatever_the_time_zone_says() {
+    // Made just after midnight, then read one time zone further west: 23:00 on its own day.
+    let days = [active(date(2027, 1, 1), 22)];
+    let mut daily = made("daily", "2027-01-01", date(2027, 1, 1));
+    daily.created_at = active(date(2027, 1, 1), 23).1;
+    let weekly = made("weekly", "2026-W53", date(2027, 1, 4));
+    assert!(due_periods(&days, &[daily, weekly], date(2027, 1, 4)).is_empty());
+}
+
 #[test]
 fn finished_days_and_weeks_are_due_oldest_first() {
-    let days = [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 4)];
+    let days = [
+        active(date(2026, 12, 31), 18),
+        active(date(2027, 1, 1), 18),
+        active(date(2027, 1, 4), 18),
+    ];
     assert_eq!(
         due_periods(&days, &[], date(2027, 1, 4)),
         [
@@ -328,7 +350,7 @@ fn finished_days_and_weeks_are_due_oldest_first() {
 
 #[test]
 fn the_current_week_is_not_due_on_sunday() {
-    let days = [date(2027, 1, 1)];
+    let days = [active(date(2027, 1, 1), 18)];
     assert_eq!(
         due_periods(&days, &[], date(2027, 1, 3)),
         [Period::Day(date(2027, 1, 1))]
@@ -336,15 +358,16 @@ fn the_current_week_is_not_due_on_sunday() {
 }
 
 #[test]
-fn only_a_report_made_after_the_period_ended_counts() {
-    let days = [date(2027, 1, 1)];
+fn a_report_that_misses_later_activity_does_not_count() {
+    let days = [active(date(2027, 1, 1), 18), active(date(2027, 1, 3), 18)];
     let partial = [
         made("daily", "2027-01-01", date(2027, 1, 1)),
         made("weekly", "2026-W53", date(2027, 1, 3)),
     ];
-    assert_eq!(due_periods(&days, &partial, date(2027, 1, 4)).len(), 2);
+    assert_eq!(due_periods(&days, &partial, date(2027, 1, 4)).len(), 3);
     let complete = [
         made("daily", "2027-01-01", date(2027, 1, 2)),
+        made("daily", "2027-01-03", date(2027, 1, 4)),
         made("weekly", "2026-W53", date(2027, 1, 4)),
     ];
     assert!(due_periods(&days, &complete, date(2027, 1, 4)).is_empty());

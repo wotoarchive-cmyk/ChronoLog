@@ -235,27 +235,31 @@ fn a_database_from_a_newer_version_is_refused_and_left_alone() {
 #[test]
 fn activity_days_are_distinct_and_ascending() {
     let mut db = Db::open_in_memory().unwrap();
-    let row = |day: &str| SessionRow {
+    let row = |day: &str, end_at: i64| SessionRow {
         id: None,
         app_name: "a.exe".into(),
         product: None,
         site: None,
         day: day.parse().unwrap(),
         start_at: 0,
-        end_at: 1,
+        end_at,
         duration_secs: 1,
     };
     db.write_batch(
-        &[row("2027-01-02"), row("2026-12-31"), row("2027-01-02")],
+        &[
+            row("2027-01-02", 9),
+            row("2026-12-31", 5),
+            row("2027-01-02", 7),
+        ],
         &[],
         &[],
     )
     .unwrap();
-    let days: Vec<String> = db
+    let days: Vec<(String, i64)> = db
         .activity_days()
         .unwrap()
-        .iter()
-        .map(|d| d.to_string())
+        .into_iter()
+        .map(|(day, end)| (day.to_string(), end))
         .collect();
-    assert_eq!(days, ["2026-12-31", "2027-01-02"]);
+    assert_eq!(days, [("2026-12-31".into(), 5), ("2027-01-02".into(), 9)]);
 }

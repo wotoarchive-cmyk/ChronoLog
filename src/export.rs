@@ -138,7 +138,15 @@ fn tables(days: &[(NaiveDate, DailyReport)], style: CsvStyle) -> [Table; 4] {
         "apps",
         style,
         &[
-            "Date", "Week", "App", "Program", "Website", "Time", "Hours", "Share", "Sessions",
+            "Date",
+            "Week",
+            "App",
+            "Program",
+            "Website",
+            "Time",
+            "Hours",
+            "Share (%)",
+            "Sessions",
         ],
     );
     let mut timeline = Table::new(
@@ -181,7 +189,7 @@ fn tables(days: &[(NaiveDate, DailyReport)], style: CsvStyle) -> [Table; 4] {
                 app.site.clone().unwrap_or_default(),
                 clock(app.total_secs),
                 hours(app.total_secs),
-                format!("{}%", style.number(app.percent, 1)),
+                style.number(app.percent, 1),
                 app.sessions.to_string(),
             ]);
         }

@@ -185,24 +185,37 @@ pub fn week_bounds(date: NaiveDate) -> (NaiveDate, NaiveDate) {
     (monday, monday + Days::new(6))
 }
 
-/// Finished days and weeks with activity that still lack a report made after their end,
-/// in the order they ended. A week is identified by its Monday.
-pub fn due_periods(days: &[NaiveDate], reports: &[ReportRow], today: NaiveDate) -> Vec<Period> {
-    let missing = |kind: &str, label: String, last: NaiveDate| {
+/// Finished days and weeks with activity that still lack a complete report, in the order they
+/// ended. `days` holds the end of each day's last session. A week is identified by its Monday.
+///
+/// A report is complete if nothing was recorded after it was made. Comparing instants, not
+/// calendar dates, keeps this true when the PC changes time zone.
+pub fn due_periods(
+    days: &[(NaiveDate, i64)],
+    reports: &[ReportRow],
+    today: NaiveDate,
+) -> Vec<Period> {
+    let missing = |kind: &str, label: String, last_end: i64| {
         !reports.iter().any(|report| {
-            report.kind == kind
-                && report.period == label
-                && local(report.created_at).date_naive() > last
+            report.kind == kind && report.period == label && report.created_at >= last_end
         })
     };
+    // The latest activity of each week, by Monday.
+    let mut weeks = BTreeMap::new();
+    for &(day, end) in days {
+        let last_end = weeks.entry(week_bounds(day).0).or_insert(end);
+        *last_end = end.max(*last_end);
+    }
     // Keyed by last day; a day sorts before the week ending with it.
     let mut due = BTreeMap::new();
-    for &day in days {
-        if day < today && missing("daily", day.to_string(), day) {
+    for &(day, end) in days {
+        if day < today && missing("daily", day.to_string(), end) {
             due.insert((day, 0), Period::Day(day));
         }
-        let (monday, sunday) = week_bounds(day);
-        if sunday < today && missing("weekly", week_label(day), sunday) {
+    }
+    for (monday, end) in weeks {
+        let sunday = week_bounds(monday).1;
+        if sunday < today && missing("weekly", week_label(monday), end) {
             due.insert((sunday, 1), Period::Week(monday));
         }
     }
