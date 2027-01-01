@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use crate::{
     config::Config,
     db::{AudioRow, DayStats, Db, ReportRow, SessionRow},
+    export::{self, CsvStyle},
     report::{self, Period},
 };
 
@@ -357,6 +358,17 @@ impl Engine {
     ) -> Result<ReportRow> {
         self.flush()?;
         report::generate(&mut self.db, &self.config, dir, period, now)
+    }
+
+    /// Writes pending data, then exports `period`, or everything, as CSV files.
+    pub fn export_csv(
+        &mut self,
+        root: &Path,
+        period: Option<Period>,
+        style: CsvStyle,
+    ) -> Result<PathBuf> {
+        self.flush()?;
+        export::export(&self.db, &self.config, root, period, style)
     }
 
     /// Creates the reports of finished days and weeks once the date has changed.

@@ -252,6 +252,16 @@ impl Db {
         days.map(|day| Ok(day?.parse()?)).collect()
     }
 
+    /// Days with anything recorded, oldest first.
+    pub fn data_days(&self) -> Result<Vec<NaiveDate>> {
+        let mut statement = self.conn.prepare(
+            "SELECT day FROM sessions UNION SELECT day FROM daily_stats
+             UNION SELECT day FROM background_audio ORDER BY day",
+        )?;
+        let days = statement.query_map([], |row| row.get::<_, String>(0))?;
+        days.map(|day| Ok(day?.parse()?)).collect()
+    }
+
     /// Summed counters for `from..=to`.
     pub fn stats_between(&self, from: NaiveDate, to: NaiveDate) -> Result<DayStats> {
         Ok(self.conn.query_row(

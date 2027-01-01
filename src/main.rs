@@ -5,6 +5,7 @@
 
 mod config;
 mod db;
+mod export;
 mod report;
 mod startup;
 mod tracker;
@@ -146,6 +147,7 @@ fn run() -> Result<()> {
     let paths = ui::Paths {
         config: dir.join("config.toml"),
         reports: dir.join("reports"),
+        exports: dir.join("exports"),
     };
     fs::create_dir_all(&paths.reports)
         .with_context(|| format!("could not create {}", paths.reports.display()))?;

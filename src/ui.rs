@@ -1,7 +1,7 @@
 //! The window: header, Today, Reports and Settings views.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -21,6 +21,7 @@ use windows::{
 use crate::{
     config::Config,
     db::{AudioRow, DayStats, ReportRow, SessionRow},
+    export::CsvStyle,
     report::{self, AppEntry, Period},
     startup::{self, Startup},
     tracker::{lock, SharedEngine},
@@ -36,6 +37,7 @@ const WARNING_COLOR: Color32 = Color32::from_rgb(200, 130, 0);
 pub struct Paths {
     pub config: PathBuf,
     pub reports: PathBuf,
+    pub exports: PathBuf,
 }
 
 /// Editable copy of the settings shown in the Settings view.
@@ -283,6 +285,25 @@ impl ChronoApp {
         self.load_reports();
     }
 
+    /// Exports CSV files and opens the folder they are in.
+    fn export(&mut self, period: Option<Period>) {
+        let result = lock(&self.engine).export_csv(&self.paths.exports, period, CsvStyle::system());
+        let folder = result.as_ref().ok().cloned();
+        self.report_result(result, |folder| {
+            format!("Exported CSV files to {}", folder.display())
+        });
+        if let Some(folder) = folder {
+            self.open_folder(&folder);
+        }
+    }
+
+    fn run_action(&mut self, period: Period, action: PeriodAction) {
+        match action {
+            PeriodAction::Report => self.generate(period),
+            PeriodAction::Csv => self.export(Some(period)),
+        }
+    }
+
     fn load_reports(&mut self) {
         let result = lock(&self.engine).db.reports();
         match result {
@@ -361,10 +382,10 @@ impl ChronoApp {
         }
     }
 
-    fn open_reports_folder(&mut self) {
-        let result = std::fs::create_dir_all(&self.paths.reports).and_then(|()| {
+    fn open_folder(&mut self, folder: &Path) {
+        let result = std::fs::create_dir_all(folder).and_then(|()| {
             std::process::Command::new("explorer.exe")
-                .arg(&self.paths.reports)
+                .arg(folder)
                 .spawn()
         });
         if let Err(error) = result {
@@ -514,19 +535,30 @@ impl ChronoApp {
     }
 
     fn reports_tab(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Open Reports Folder").clicked() {
-            self.open_reports_folder();
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Open Reports Folder").clicked() {
+                self.open_folder(&self.paths.reports.clone());
+            }
+            if ui
+                .button("Export All to CSV")
+                .on_hover_text("Everything tracked so far, for Excel, Calc or Google Sheets")
+                .clicked()
+            {
+                self.export(None);
+            }
+        });
         ui.add_space(8.0);
         ui.strong("Report a past period");
         let today = Local::now().date_naive();
         let day = self.past_day.to_string();
-        if let Some(period) = period_picker(ui, "Day", &mut self.past_day, 1, &day, today) {
-            self.generate(Period::Day(period));
+        if let Some((date, action)) = period_picker(ui, "Day", &mut self.past_day, 1, &day, today) {
+            self.run_action(Period::Day(date), action);
         }
         let week = report::week_label(self.past_week);
-        if let Some(period) = period_picker(ui, "Week", &mut self.past_week, 7, &week, today) {
-            self.generate(Period::Week(period));
+        if let Some((date, action)) =
+            period_picker(ui, "Week", &mut self.past_week, 7, &week, today)
+        {
+            self.run_action(Period::Week(date), action);
         }
         ui.separator();
 
@@ -620,7 +652,13 @@ fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
-/// `< period >` stepper with a button; returns the date to report when pressed.
+#[derive(Clone, Copy)]
+enum PeriodAction {
+    Report,
+    Csv,
+}
+
+/// `< period >` stepper with two buttons; returns the date and the one pressed.
 fn period_picker(
     ui: &mut egui::Ui,
     name: &str,
@@ -628,7 +666,7 @@ fn period_picker(
     step_days: u64,
     label: &str,
     today: NaiveDate,
-) -> Option<NaiveDate> {
+) -> Option<(NaiveDate, PeriodAction)> {
     let mut chosen = None;
     ui.horizontal(|ui| {
         ui.label(format!("{name}:"));
@@ -644,7 +682,10 @@ fn period_picker(
             *date = next;
         }
         if ui.button("Generate").clicked() {
-            chosen = Some(*date);
+            chosen = Some((*date, PeriodAction::Report));
+        }
+        if ui.button("Export CSV").clicked() {
+            chosen = Some((*date, PeriodAction::Csv));
         }
     });
     chosen

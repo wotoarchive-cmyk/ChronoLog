@@ -26,6 +26,7 @@ Written in Rust with `egui`/`eframe`, a tray icon and SQLite.
 | Time per site | Optional [browser rules](#time-per-site-browser_rules) such as `GitHub` or `YouTube`, without storing window titles. |
 | Background audio | Counts programs playing behind the one you use, such as a Discord call during a game, without adding to active time. |
 | Daily and weekly reports | Totals, app ranking and timeline; weekly reports compare with the previous week. |
+| CSV export | Tables for Excel, LibreOffice Calc or Google Sheets. |
 | Privacy blacklist | Listed programs are never tracked. Bitwarden, the lock screen and ChronoLog itself are listed by default. |
 
 ## Install
@@ -87,13 +88,25 @@ under the `^` arrow; drag the icon onto the taskbar to keep it in view.
 The window has three views:
 
 - **Today:** active time, away time, app switches, background audio and a table of programs.
-- **Reports:** reports made so far, a button to open their folder, and reports for an earlier
-  day or week.
+- **Reports:** reports made so far, a button to open their folder, reports for an earlier
+  day or week, and CSV export.
 - **Settings:** start with Windows, away timeout, session merge gap, blacklist and AFK-exempt
   programs.
 
-Reports are made when you ask for them, with **Generate Daily Report** or
-**Generate Weekly Report** at the top of the window.
+### Automatic reports
+
+ChronoLog creates the report of each finished day and week by itself: when the date changes, or
+the next time it starts if the PC was off or asleep at midnight. This also happens while
+tracking is paused.
+
+- Every past day with activity gets a daily report, including older ones that are still missing.
+- A weekly report is made from Monday 00:00, so that it includes all of Sunday.
+- A report made before its day or week ended is partial, so a final one is still created.
+  Existing reports are never changed.
+- If a report cannot be written, the window says why and ChronoLog tries again later.
+
+You can also make one at any time, with **Generate Daily Report** or **Generate Weekly Report**
+at the top of the window.
 
 ### Start with Windows
 
@@ -180,6 +193,7 @@ Everything is in `%APPDATA%\ChronoLog\`:
 | `config.toml` | Settings |
 | `chronolog.db` | SQLite database (`sessions`, `daily_stats`, `background_audio`, `reports`) |
 | `reports\` | Generated reports |
+| `exports\` | CSV exports |
 
 Set the `CHRONOLOG_DATA_DIR` environment variable to use a different folder, for example to
 try things out without touching your real data. It runs next to your normal ChronoLog.
@@ -219,6 +233,26 @@ Part of a daily report, with made-up data:
 In JSON, durations are in seconds (`*_secs`), with readable text next to them. Each app and
 timeline entry has `app_name` (the executable), `product` and `site` (`null` when not known)
 and `display_name`.
+
+## CSV export
+
+In the **Reports** view, **Export CSV** exports the chosen day or week, and **Export All to CSV**
+exports everything tracked so far. The folder with the files opens when they are ready. Every
+export gets a new folder, so a file you have edited is never overwritten.
+
+| File | One row per | Columns |
+|---|---|---|
+| `..._days.csv` | day | date, weekday, week, active and AFK time, app switches, most used app |
+| `..._apps.csv` | day and app | date, week, app, program, website, time, share, sessions |
+| `..._timeline.csv` | interval | date, week, start, end, duration, app, program, website |
+| `..._background_audio.csv` | day and program | date, week, app, program, time |
+
+- Times are written twice: as `h:mm:ss`, which spreadsheets can add up, and as a plain number
+  of hours or minutes for charts.
+- The column separator and decimal mark follow your Windows regional settings, so the files open
+  correctly with a double click in Excel. In LibreOffice Calc or Google Sheets, check that the
+  separator detected on import is the right one.
+- The **Week** and **App** columns are handy for filters and pivot tables.
 
 ## Privacy
 
