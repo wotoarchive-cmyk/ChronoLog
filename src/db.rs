@@ -243,6 +243,15 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Days with at least one session, oldest first.
+    pub fn activity_days(&self) -> Result<Vec<NaiveDate>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT day FROM sessions ORDER BY day")?;
+        let days = statement.query_map([], |row| row.get::<_, String>(0))?;
+        days.map(|day| Ok(day?.parse()?)).collect()
+    }
+
     /// Summed counters for `from..=to`.
     pub fn stats_between(&self, from: NaiveDate, to: NaiveDate) -> Result<DayStats> {
         Ok(self.conn.query_row(

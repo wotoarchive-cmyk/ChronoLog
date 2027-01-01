@@ -185,6 +185,30 @@ pub fn week_bounds(date: NaiveDate) -> (NaiveDate, NaiveDate) {
     (monday, monday + Days::new(6))
 }
 
+/// Finished days and weeks with activity that still lack a report made after their end,
+/// in the order they ended. A week is identified by its Monday.
+pub fn due_periods(days: &[NaiveDate], reports: &[ReportRow], today: NaiveDate) -> Vec<Period> {
+    let missing = |kind: &str, label: String, last: NaiveDate| {
+        !reports.iter().any(|report| {
+            report.kind == kind
+                && report.period == label
+                && local(report.created_at).date_naive() > last
+        })
+    };
+    // Keyed by last day; a day sorts before the week ending with it.
+    let mut due = BTreeMap::new();
+    for &day in days {
+        if day < today && missing("daily", day.to_string(), day) {
+            due.insert((day, 0), Period::Day(day));
+        }
+        let (monday, sunday) = week_bounds(day);
+        if sunday < today && missing("weekly", week_label(day), sunday) {
+            due.insert((sunday, 1), Period::Week(monday));
+        }
+    }
+    due.into_values().collect()
+}
+
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }

@@ -293,3 +293,59 @@ fn reports_without_background_audio_have_an_empty_list_and_no_section() {
     assert_eq!(json["background_audio"], serde_json::json!([]));
     assert!(!daily_markdown(&report, "x.json").contains("Background Audio"));
 }
+
+fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+/// A stored report created at noon on `created`.
+fn made(kind: &str, period: &str, created: NaiveDate) -> ReportRow {
+    ReportRow {
+        id: 1,
+        kind: kind.into(),
+        period: period.into(),
+        created_at: Local
+            .from_local_datetime(&created.and_hms_opt(12, 0, 0).unwrap())
+            .unwrap()
+            .timestamp(),
+        md_file: String::new(),
+        json_file: String::new(),
+    }
+}
+
+#[test]
+fn finished_days_and_weeks_are_due_oldest_first() {
+    let days = [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 4)];
+    assert_eq!(
+        due_periods(&days, &[], date(2027, 1, 4)),
+        [
+            Period::Day(date(2026, 12, 31)),
+            Period::Day(date(2027, 1, 1)),
+            Period::Week(date(2026, 12, 28)),
+        ]
+    );
+}
+
+#[test]
+fn the_current_week_is_not_due_on_sunday() {
+    let days = [date(2027, 1, 1)];
+    assert_eq!(
+        due_periods(&days, &[], date(2027, 1, 3)),
+        [Period::Day(date(2027, 1, 1))]
+    );
+}
+
+#[test]
+fn only_a_report_made_after_the_period_ended_counts() {
+    let days = [date(2027, 1, 1)];
+    let partial = [
+        made("daily", "2027-01-01", date(2027, 1, 1)),
+        made("weekly", "2026-W53", date(2027, 1, 3)),
+    ];
+    assert_eq!(due_periods(&days, &partial, date(2027, 1, 4)).len(), 2);
+    let complete = [
+        made("daily", "2027-01-01", date(2027, 1, 2)),
+        made("weekly", "2026-W53", date(2027, 1, 4)),
+    ];
+    assert!(due_periods(&days, &complete, date(2027, 1, 4)).is_empty());
+}

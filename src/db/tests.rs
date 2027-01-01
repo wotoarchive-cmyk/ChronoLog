@@ -231,3 +231,31 @@ fn a_database_from_a_newer_version_is_refused_and_left_alone() {
         .unwrap();
     assert_eq!(tables, 0);
 }
+
+#[test]
+fn activity_days_are_distinct_and_ascending() {
+    let mut db = Db::open_in_memory().unwrap();
+    let row = |day: &str| SessionRow {
+        id: None,
+        app_name: "a.exe".into(),
+        product: None,
+        site: None,
+        day: day.parse().unwrap(),
+        start_at: 0,
+        end_at: 1,
+        duration_secs: 1,
+    };
+    db.write_batch(
+        &[row("2027-01-02"), row("2026-12-31"), row("2027-01-02")],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let days: Vec<String> = db
+        .activity_days()
+        .unwrap()
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+    assert_eq!(days, ["2026-12-31", "2027-01-02"]);
+}
