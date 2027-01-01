@@ -157,12 +157,25 @@ fn window_title(window: HWND) -> String {
     utf16_until_nul(&buffer)
 }
 
+/// Longest product name that is recorded.
+const MAX_PRODUCT_CHARS: usize = 80;
+
 /// `ProductName`, or `FileDescription` when that is missing.
+///
+/// Any program can claim any name, and the name ends up in Markdown reports, so characters
+/// that would start a new line, a link or HTML are dropped.
 fn pick_product_name(product: Option<String>, description: Option<String>) -> Option<String> {
     [product, description]
         .into_iter()
         .flatten()
-        .map(|name| name.trim().to_owned())
+        .map(|name| {
+            let clean: String = name
+                .chars()
+                .filter(|c| !c.is_control() && !"[]<>|".contains(*c))
+                .take(MAX_PRODUCT_CHARS)
+                .collect();
+            clean.trim().to_owned()
+        })
         .find(|name| !name.is_empty())
 }
 
@@ -466,6 +479,17 @@ mod tests {
         );
         assert_eq!(pick_product_name(None, text("Firefox")), text("Firefox"));
         assert_eq!(pick_product_name(None, text("")), None);
+    }
+
+    #[test]
+    fn a_product_name_cannot_add_lines_links_or_html_to_a_report() {
+        let text = |value: &str| Some(value.to_owned());
+        assert_eq!(
+            pick_product_name(text("Evil\r\n# ![x](a) <img>|"), None),
+            text("Evil# !x(a) img")
+        );
+        let long = "a".repeat(500);
+        assert_eq!(pick_product_name(text(&long), None).unwrap().len(), 80);
     }
 
     #[test]

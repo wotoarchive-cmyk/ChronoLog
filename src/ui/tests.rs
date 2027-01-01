@@ -69,3 +69,9 @@ fn background_audio_is_summed_up_in_one_line() {
     );
     assert_eq!(view.active_secs, 0);
 }
+
+#[test]
+fn explorer_is_started_from_the_windows_folder_only() {
+    let explorer = explorer_path();
+    assert!(explorer.is_absolute() && explorer.is_file(), "{explorer:?}");
+}

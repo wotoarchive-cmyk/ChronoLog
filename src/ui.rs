@@ -145,6 +145,12 @@ fn audio_line(config: &Config, audio: &[AudioRow]) -> Option<String> {
     (!programs.is_empty()).then(|| format!("Background audio: {}", programs.join(", ")))
 }
 
+/// The full path, so that an `explorer.exe` lying next to ChronoLog is never run instead.
+fn explorer_path() -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windows).join("explorer.exe")
+}
+
 /// Hides a window from the screen and the taskbar even while it counts as shown.
 fn set_cloaked(window: HWND, cloaked: bool) -> windows::core::Result<()> {
     let value = BOOL::from(cloaked);
@@ -384,7 +390,7 @@ impl ChronoApp {
 
     fn open_folder(&mut self, folder: &Path) {
         let result = std::fs::create_dir_all(folder).and_then(|()| {
-            std::process::Command::new("explorer.exe")
+            std::process::Command::new(explorer_path())
                 .arg(folder)
                 .spawn()
         });

@@ -4,6 +4,8 @@ target/
 *.db-wal
 *.db-shm
 reports/
+exports/
+*.csv
 config.toml
 
 # Temporary, log and editor files
