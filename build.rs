@@ -10,5 +10,6 @@ fn main() -> std::io::Result<()> {
         .set("ProductName", "ChronoLog")
         // The name shown in Task Manager and its Startup apps page.
         .set("FileDescription", "ChronoLog")
+        .set("LegalCopyright", "wotoarchive-cmyk, GPL-3.0-or-later")
         .compile()
 }

@@ -31,8 +31,13 @@ Written in Rust with `egui`/`eframe`, a tray icon and SQLite.
 
 ## Install
 
-There is no ready-made download yet, so the installer builds the program from source. It takes
-a few minutes the first time.
+**Ready-made:** download the ZIP from the
+[latest release](https://github.com/wotoarchive-cmyk/ChronoLog/releases/latest), extract it and
+double-click `Install-ChronoLog.cmd`. The program is not digitally signed, so Windows may warn
+you; check the file against `SHA256SUMS.txt`, or run
+`gh attestation verify <file> --repo wotoarchive-cmyk/ChronoLog`.
+
+**From source:** the installer builds the program. It takes a few minutes the first time.
 
 ### 1. Get the tools
 
@@ -266,6 +271,9 @@ every **Export All** folder; files you added yourself are left alone. This canno
 
 ## Privacy
 
+ChronoLog is meant for tracking your own time. Do not install it on someone else's PC or account
+without their knowledge.
+
 Nothing leaves your PC. ChronoLog makes no network connections.
 
 **Stored:** executable names, browser product names, the site names from your own rules,
@@ -339,3 +347,8 @@ After changing a drawing, build the `.ico` files again with
 
 Tests are in a `tests.rs` file in the folder named after the module; those for `probe.rs` and
 `main.rs` are at the end of those files.
+
+## License
+
+ChronoLog is free software under the [GNU General Public License v3.0 or later](LICENSE).
+Copyright (C) 2027 wotoarchive-cmyk.

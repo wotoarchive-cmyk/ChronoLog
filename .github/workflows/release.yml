@@ -1,0 +1,46 @@
+# Builds the Windows release from the tagged source, so nobody's own PC is involved.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write      # create the release
+  id-token: write      # sign the provenance attestation
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "ChronoLog-$env:GITHUB_REF_NAME-windows-x64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/chronolog.exe, install.ps1, Install-ChronoLog.cmd, LICENSE, README.md $name
+          Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
+          $files = "$name.zip", "target/release/chronolog.exe"
+          Get-FileHash $files -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content SHA256SUMS.txt -Encoding ascii
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ChronoLog-*.zip
+            target/release/chronolog.exe
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-Item ChronoLog-*.zip).Name target/release/chronolog.exe SHA256SUMS.txt `
+            --title "ChronoLog $env:GITHUB_REF_NAME" --notes-file docs/releases/$env:GITHUB_REF_NAME.md --verify-tag
